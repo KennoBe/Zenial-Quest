@@ -970,7 +970,7 @@ function Planner:Build(log)
 end
 
 -- Take every quest out once and put it back where it fits best now.
-function Planner:Reinsert(seq, best)
+function Planner:Reinsert(seq, best, better)
     local set = {}
     for _, tid in ipairs(seq) do set[self.tasks[tid].quest.id] = true end
     local quests = sortedKeys(set)
@@ -982,7 +982,10 @@ function Planner:Reinsert(seq, best)
         end
         local trial = self:_insertChain(rest, chain)
         local c = self:Cost(trial)
-        if c < best - 1.0 then best, seq = c, trial end
+        if c < best - 1.0 then
+            best, seq = c, trial
+            if better then better(seq) end
+        end
     end
     return seq, best
 end
@@ -1003,12 +1006,13 @@ local function targetsFor(near, pm, tids)
     return sortedKeys(set)
 end
 
-function Planner:Improve(seq, passes, log)
+-- better (optional): called with every order that beats the last one, so an interrupted run is not lost.
+function Planner:Improve(seq, passes, log, better)
     passes = passes or 6
     local best = self:Cost(seq)
     for p = 1, passes do
         local start = best
-        seq, best = self:Reinsert(seq, best)
+        seq, best = self:Reinsert(seq, best, better)
         local order = copyRange(seq, 1, #seq)
         shuffle(order, self.nextInt)
         for _, tid in ipairs(order) do                         -- move one task
@@ -1024,6 +1028,7 @@ function Planner:Improve(seq, passes, log)
                     local c = self:Cost(trial, best)
                     if c < best - 1.0 then
                         best, seq = c, trial
+                        if better then better(seq) end
                         break
                     end
                 end
@@ -1047,6 +1052,7 @@ function Planner:Improve(seq, passes, log)
                         local c = self:Cost(trial, best)
                         if c < best - 1.0 then
                             best, seq = c, trial
+                            if better then better(seq) end
                             break
                         end
                     end

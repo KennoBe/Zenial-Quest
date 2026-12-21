@@ -134,6 +134,9 @@ local REASONS = {
     slow = tr("langsamer als Gegner töten", "slower than killing enemies"),
     skipped = tr("ausgelassen", "left out"),
     region = tr("außerhalb des Gebiets", "outside the region"),
+    needs = tr("braucht die ausgelassene Quest %s", "needs the left-out quest %s"),
+    failed = tr("fehlgeschlagen: abbrechen und neu annehmen", "failed: abandon and accept it again"),
+    skipStep = tr("Schritt ausgelassen: %s", "step left out: %s"),
 }
 
 local T = {}
@@ -178,8 +181,8 @@ local function zoneName(zone)
     local data = NS.Quest.Data()
     local rec = data and data.zones[zone]
     if not rec then return tostring(zone) end
-    local info = rec.m and C_Map and C_Map.GetMapInfo and C_Map.GetMapInfo(rec.m)
-    if info and info.name and info.name ~= "" then return info.name end
+    local name = rec.m and NS.Adapter.MapName(rec.m)
+    if name then return name end
     return NS.Text(rec.de or rec.n, rec.n) or tostring(zone)
 end
 T.ZoneName = zoneName
@@ -190,6 +193,7 @@ function T.StepTitle(step)
         local tr = step.transport or {}
         return string.format(tr.kind == "z" and L.zeppelin or L.ship, zoneName(tr.to and tr.to.zone))
     end
+    if step.kind == "G" then return string.format(L.grind, step.to) end
     if step.kind == "A" then
         if task.unit == "item" then return L.startItem .. ": " .. (T.TargetName(task.target) or T.QuestName(step.quest)) end
         return L.accept .. ": " .. T.QuestName(step.quest)
@@ -206,7 +210,7 @@ end
 -- A step as verb and name: "Collect", "Dark Wolf" (the quest is not part of it); a travel step has no verb.
 function T.StepParts(step)
     local task = step.task
-    if step.kind == "R" then return nil, T.StepTitle(step) end
+    if step.kind == "R" or step.kind == "G" then return nil, T.StepTitle(step) end
     if step.kind == "A" then
         if task.unit == "item" then return L.startItem, T.TargetName(task.target) or T.QuestName(step.quest) end
         return L.accept, T.QuestName(step.quest)
@@ -227,6 +231,10 @@ end
 function T.StepDetail(step)
     if step.kind == "R" then return step.site and string.format(L.departure, zoneName(step.site.zone)) or nil end
     if step.kind == "O" then return T.QuestName(step.quest) end
+    if step.kind == "G" then
+        local mob = T.TargetName(step.task.target)
+        return mob and string.format(L.grindAt, mob, math.floor((step.kills or 0) + 0.5)) or nil
+    end
     local who = step.site and step.site.who
     local name = who and T.TargetName(who)
     return name and string.format(L.at, name) or nil
@@ -287,7 +295,8 @@ end
 function T.ReasonText(off)
     local text = REASONS[off.code] or off.code
     if off.code == "level" then return string.format(text, off.arg or 0) end
-    if off.code == "prereq" or off.code == "parent" or off.code == "excl" then
+    if off.code == "skipStep" then return string.format(text, T.StepTitle({kind = off.task.kind, quest = off.quest, task = off.task})) end
+    if off.code == "needs" or off.code == "prereq" or off.code == "parent" or off.code == "excl" then
         return string.format(text, off.arg and T.QuestName(off.arg) or "?")
     end
     return text

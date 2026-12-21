@@ -44,6 +44,7 @@ AutoQuest.PathQuests = pathQuests
 local seen, seenNpc, seenAt = {}, nil, 0
 local function once(step, questID)
     local npc = call(_G.UnitGUID, "npc")
+    if NS.Adapter.Secret(npc) then npc = nil end
     local now = tonumber(call(_G.GetTime)) or 0
     if npc ~= seenNpc or now - seenAt > 30 then seen = {} end
     seenNpc, seenAt = npc, now

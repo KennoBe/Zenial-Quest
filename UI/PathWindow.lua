@@ -221,9 +221,9 @@ local function fill(row, item, width)
         row.title:SetText(Tx.QuestName(off.quest))
         put(row.detail, row, 12, 20, 12)
         row.detail:SetText(Tx.ReasonText(off))
-        if off.code == "skipped" then
+        if off.code == "skipped" or off.code == "skipStep" then
             row.button:SetText(L.bringBack); row.button:SetWidth(BUTTON_W); row.button:Show()
-            row.action = function() Q.Unskip(off.quest) end
+            row.action = function() Q.Unskip(off.key or off.quest) end
         end
     end
     Th.UpdateRow(row, {flat = flat, section = section, selected = selected})

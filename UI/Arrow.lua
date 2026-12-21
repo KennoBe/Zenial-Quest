@@ -71,7 +71,8 @@ function Arrow.Locate(step)
     local world = route.world
     local px, py, continent = world:PosOnMap(mapID, x, y)
     if not px then return nil end
-    local near = nearestSite(step, world, px, py, continent)
+    -- only the current step moves to the place at hand: the later ones are planned from other places
+    local near = step == Q.Current() and nearestSite(step, world, px, py, continent) or site
     if near ~= site then                                   -- the step now leads to the nearer place: map and window follow
         step.site, site = near, near
         if NS.MapLine and NS.MapLine.Refresh then pcall(NS.MapLine.Refresh) end

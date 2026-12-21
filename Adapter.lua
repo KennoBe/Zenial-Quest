@@ -16,8 +16,14 @@ local function api(tbl, name)
     return type(tbl) == "table" and tbl[name] or nil
 end
 
+-- A value the game withholds (instances, combat): it must not be compared, counted with or concatenated.
+local function secret(value)
+    return type(_G.issecretvalue) == "function" and _G.issecretvalue(value) == true
+end
+A.Secret = secret
+
 local function num(v)
-    if type(v) == "number" then return v end
+    if type(v) == "number" and not secret(v) then return v end
     return nil
 end
 
@@ -88,7 +94,9 @@ local function objectives(id)
     if type(list) ~= "table" then return out end
     for i, o in ipairs(list) do
         if type(o) == "table" then
-            out[i] = {type = type(o.type) == "string" and o.type or "", done = num(o.numFulfilled) or 0,
+            -- withheld counts: rather no objectives than wrong ones (the path then keeps what it knows from the data)
+            if secret(o.numFulfilled) or secret(o.numRequired) or secret(o.finished) then return {} end
+            out[i] = {type = not secret(o.type) and type(o.type) == "string" and o.type or "", done = num(o.numFulfilled) or 0,
                 need = num(o.numRequired) or 0, finished = o.finished == true}
         end
     end
@@ -111,8 +119,10 @@ function A.Log()
             id, level, header = num(qid), num(l), h
         end
         if id and id > 0 and not header then
-            local complete = call(api(C_QuestLog, "IsComplete"), id) == true
-            out[id] = {complete = complete, level = level, objectives = objectives(id)}
+            local complete = call(api(C_QuestLog, "IsComplete"), id)
+            local failed = call(api(C_QuestLog, "IsFailed"), id)
+            complete = not secret(complete) and complete == true
+            out[id] = {complete = complete, failed = not complete and not secret(failed) and failed == true, level = level, objectives = objectives(id)}
         end
     end
     return out
@@ -143,22 +153,14 @@ local HEARTHSTONE = 6948
 A.HEARTHSTONE = HEARTHSTONE
 function A.HearthIn()
     local count = call(api(C_Item, "GetItemCount"), HEARTHSTONE) or call(_G.GetItemCount, HEARTHSTONE)
-    if type(_G.issecretvalue) == "function" and _G.issecretvalue(count) then return nil end
     if not num(count) or count < 1 then return nil end
     local start, duration = call(api(C_Container, "GetItemCooldown"), HEARTHSTONE)
     if start == nil then start, duration = call(_G.GetItemCooldown, HEARTHSTONE) end
-    if type(_G.issecretvalue) == "function" and (_G.issecretvalue(start) or _G.issecretvalue(duration)) then return nil end
     if not num(start) or not num(duration) or duration <= 1.5 then return 0 end      -- 1.5 s: the global cooldown
     return math.max(0, start + duration - A.Now())
 end
 
 -- Title in the client's language, if the client knows the quest (also for turned-in quests).
--- A value the game withholds (instances, combat): it must not be compared or concatenated.
-local function secret(value)
-    return type(_G.issecretvalue) == "function" and _G.issecretvalue(value) == true
-end
-A.Secret = secret
-
 function A.QuestTitle(id)
     local title = call(api(C_QuestLog, "GetTitleForQuestID"), id)
     if secret(title) then return nil end
@@ -205,15 +207,17 @@ end
 
 -- ---- UI round 2: objective texts, quest log, quest tooltip, map names (display and clicks only)
 
--- Objective lines of a quest in the log, in the game's language (display only): {{text, done, need, finished, type}}.
+-- Objective lines of a quest in the log, in the game's language (display only): {{text, done, need, finished, type,
+-- index = place in the game's list}}.
 function A.QuestObjectives(id)
     local list = call(api(C_QuestLog, "GetQuestObjectives"), id)
     local out = {}
     if type(list) ~= "table" then return out end
-    for _, o in ipairs(list) do
-        if type(o) == "table" and not secret(o.text) and not secret(o.numFulfilled) and type(o.text) == "string" and o.text ~= "" then
+    for i, o in ipairs(list) do
+        if type(o) == "table" and not secret(o.text) and not secret(o.numFulfilled) and not secret(o.finished) and type(o.text) == "string" and o.text ~= "" then
             out[#out + 1] = {text = o.text, done = num(o.numFulfilled) or 0, need = num(o.numRequired) or 0,
-                finished = o.finished == true, type = type(o.type) == "string" and o.type or ""}
+                finished = o.finished == true, index = i,
+                type = not secret(o.type) and type(o.type) == "string" and o.type or ""}
         end
     end
     return out

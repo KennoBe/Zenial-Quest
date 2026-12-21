@@ -45,6 +45,7 @@ local function initDB()
     end
     db.chars = type(db.chars) == "table" and db.chars or {}
     db.ui = type(db.ui) == "table" and db.ui or {}
+    db.counts = type(db.counts) == "table" and db.counts or {}
     local key = A.CharacterKey()
     local char = type(db.chars[key]) == "table" and db.chars[key] or {}
     db.chars[key] = char
@@ -77,11 +78,32 @@ local function readState(extraCompleted)
         nodes = Q.char.nodes, bind = hearthIn and Q.char.bind or nil, hearthIn = hearthIn}, p
 end
 
+-- How many an objective asks for, where the data set does not say it: the log tells it, and the next plan of any
+-- character of the account uses it. db.counts["<quest>:<objective>"] = number.
+local function learnCounts(data, log)
+    for qid, entry in pairs(log) do
+        local rec = data and data.quests[qid]
+        local list = rec and rec.o
+        if list and #list > 0 and #list == #entry.objectives then
+            for i, o in ipairs(list) do
+                local need = entry.objectives[i].need
+                if not o.c and need and need > 0 then Q.db.counts[qid .. ":" .. i] = need end
+            end
+        end
+    end
+end
+
 -- ------------------------------------------------------------------ background work
+-- Improving in the background stops after this much work per plan: the paths come improved from the build, the game only
+-- smooths what was put in. Lua milliseconds, spread over many frames.
+Q.IMPROVE_BUDGET = 8000
+Q.IMPROVE_SLICE_MS = 2
+Q.ERROR_PAUSE = 10          -- seconds before the next event tries again after an error
 local job, jobKind, wanted
+local improveSpent, errorAt = 0, nil
 local sliceStart = 0
 local function slice()
-    if A.Clock() - sliceStart >= Q.SLICE_MS then coroutine.yield() end
+    if A.Clock() - sliceStart >= (jobKind == "improve" and Q.IMPROVE_SLICE_MS or Q.SLICE_MS) then coroutine.yield() end
 end
 
 local runner = CreateFrame("Frame")
@@ -100,31 +122,65 @@ Q.Want = want
 
 local turnedIn = {}           -- turned in this session, before GetAllCompletedQuestIDs knows it
 
-local function planJob()
-    local state, p = readState(turnedIn)
-    local data = p.faction and NS.Data and NS.Data[p.faction]
-    if not data then setStatus("nodata"); return end
+-- One section planned; nil when no section fits.
+local function planSection(state, p, data, closed)
     local s = Q.db.settings
     local section = NS.Route.FindSection({faction = p.faction, race = p.race, goal = s.goal, state = state,
-        pinned = Q.char.pinnedSection})
+        current = Q.char.section, pinned = Q.char.pinnedSection, closed = closed})
     if section and Q.char.pinnedSection and section.key ~= Q.char.pinnedSection then
         Q.char.pinnedSection = nil                  -- the chosen block is done or no longer fits the level
     end
-    if not section then
-        Q.route = nil
-        setStatus(NS.Route.FindStart(p.faction, p.race) and "toohigh" or "nostart")
-        return
-    end
-    setStatus("planning")
+    if not section then return nil end
+    -- while a path is shown it stays until the new one is there
+    if not (Q.route and Q.status == "ready") then setStatus("planning") end
     local tag = orderTag(data, section)
     local route = NS.Route.New({faction = p.faction, race = p.race, class = p.class, goal = s.goal, section = section,
         dungeons = s.dungeons, elite = s.elite, classQuests = s.classQuests,
         skipQuests = Q.char.skipQuests, skipSteps = Q.char.skipSteps,
+        counts = Q.db.counts,
         order = Q.char.orderTag == tag and Q.char.order or nil, yield = slice, state = state})
     route:Plan()
+    return route, tag
+end
+
+-- Quests that will not come: they keep no section open. Those of the route shown and of the sections found empty.
+local empty = {}
+local function closedQuests(route)
+    local out = {}
+    for qid in pairs(empty) do out[qid] = true end
+    for qid in pairs(route and route:Closed() or Q.char.skipQuests) do out[qid] = true end
+    return out
+end
+
+local SECTION_TRIES = 6
+local function planJob()
+    local state, p = readState(turnedIn)
+    local data = p.faction and NS.Data and NS.Data[p.faction]
+    if not data then setStatus("nodata"); return end
+    empty = {}
+    learnCounts(data, state.log)
+    local route, tag
+    for _ = 1, SECTION_TRIES do
+        local found, foundTag = planSection(state, p, data, closedQuests())
+        if not found then break end
+        route, tag = found, foundTag
+        if #route.steps > 0 then break end
+        -- open quests, but none of them can come (left out, struck by the world): on to the next section
+        for _, key in ipairs(route.section.steps or {}) do
+            local qid = NS.Route.ParseKey(key)
+            if qid then empty[qid] = true end
+        end
+    end
+    if not route then
+        Q.route = nil
+        setStatus(NS.Route.FindStart(p.faction, p.race) and "toohigh" or "nostart")
+        return
+    end
     Q.route = route
+    Q.char.section = route.section.key
     Q.char.order, Q.char.orderTag = route:Keys(), tag
-    Q.improved = false
+    Q.improved, improveSpent = false, 0
+    Q.emptyPlan = #route.steps == 0
     setStatus("ready")
     notify("plan")
 end
@@ -134,9 +190,11 @@ local function updateJob()
     local state, p = readState(turnedIn)
     -- another start path or zone block fits now (level up, the block is done, another zone): plan anew
     local section = NS.Route.FindSection({faction = p.faction, race = p.race, goal = Q.db.settings.goal, state = state,
-        current = Q.route.section and Q.route.section.key, pinned = Q.char.pinnedSection})
+        current = Q.route.section and Q.route.section.key, pinned = Q.char.pinnedSection, closed = closedQuests(Q.route)})
     if not section or not Q.route.section or section.key ~= Q.route.section.key then return planJob() end
+    learnCounts(NS.Data[p.faction], state.log)
     Q.route:Update(state)
+    if #Q.route.steps == 0 and not Q.emptyPlan then return planJob() end
     Q.char.order = Q.route:Keys()
     notify("update")
     if Q.route.rebuild then want("plan") end
@@ -144,7 +202,10 @@ end
 
 local function improveJob()
     if not Q.route or Q.improved then return end
-    if Q.route:Improve(Q.IMPROVE_PASSES) then
+    local better
+    if improveSpent >= Q.IMPROVE_BUDGET then better = Q.route:TakeBetter()     -- the budget is gone: what was found so far
+    else better = Q.route:Improve(Q.IMPROVE_PASSES) end
+    if better then
         Q.char.order = Q.route:Keys()
         notify("improve")
     end
@@ -164,24 +225,35 @@ runner:SetScript("OnUpdate", function(self)
                 return
             end
         end
+        if errorAt and wanted ~= "plan" then wanted = "plan" end   -- after an error the path starts from scratch
         if wanted == "improve" and A.Combat() then return end
         local kind = wanted
         wanted = nil
         start(kind, JOBS[kind])
     end
-    if jobKind == "improve" and wanted then                     -- the path has to follow the game first
-        job = nil
+    if jobKind == "improve" and wanted then                     -- the path has to follow the game first; what the
+        job = nil                                               -- improvement found so far goes in with the update
         return
     end
     if jobKind == "improve" and A.Combat() then return end      -- waits for the end of the fight
     sliceStart = A.Clock()
     local ok, err = coroutine.resume(job)
+    if jobKind == "improve" then
+        local before = improveSpent
+        improveSpent = improveSpent + (A.Clock() - sliceStart)
+        if ok and before < Q.IMPROVE_BUDGET and improveSpent >= Q.IMPROVE_BUDGET and coroutine.status(job) ~= "dead" then
+            job = nil                                           -- the next job only takes over the result
+            return
+        end
+    end
     if not ok then
         job = nil
+        errorAt = A.Now()
         setStatus("error")
         if not Q.reported then Q.reported = true; A.Print(tostring(err)) end
         return
     end
+    if coroutine.status(job) == "dead" and jobKind ~= "improve" then errorAt = nil end
     if coroutine.status(job) == "dead" then job = nil end      -- a request that came meanwhile runs next frame
 end)
 
@@ -211,11 +283,12 @@ function Q.SectionChoices()
     local state, p = readState(turnedIn)
     if not p.faction then return {} end
     return NS.Route.SectionChoices({faction = p.faction, race = p.race, goal = Q.db.settings.goal, state = state,
-        pinned = Q.char.pinnedSection})
+        current = Q.char.section, pinned = Q.char.pinnedSection, closed = closedQuests(Q.route)})
 end
 function Q.PinnedSection() return Q.char and Q.char.pinnedSection end
 function Q.PinSection(key)
     Q.char.pinnedSection = key
+    Q.char.section = nil                        -- "automatic" chooses anew by level and zone
     want("plan")
 end
 
@@ -240,10 +313,12 @@ function Q.SkipStep(key)
 end
 function Q.Unskip(what)
     if type(what) == "number" then Q.char.skipQuests[what] = nil else Q.char.skipSteps[what] = nil end
+    Q.char.order = nil                                  -- back to the order of the build, where the quest has its place
     want("plan")
 end
 function Q.ResetSkips()
     Q.char.skipQuests, Q.char.skipSteps = {}, {}
+    Q.char.order = nil
     want("plan")
 end
 
@@ -301,12 +376,12 @@ driver:SetScript("OnEvent", function(_, event, arg)
         return
     else
         if event == "QUEST_TURNED_IN" and type(arg) == "number" then turnedIn[arg] = true end
-        if Q.status == "ready" or Q.status == "planning" then pendingAt = A.Now() end
+        if Q.status ~= "loading" then pendingAt = A.Now() end
     end
 end)
 -- the update after a burst of events
 driver:SetScript("OnUpdate", function()
-    if pendingAt and A.Now() - pendingAt >= Q.UPDATE_DELAY then
+    if pendingAt and A.Now() - pendingAt >= Q.UPDATE_DELAY and not (errorAt and A.Now() - errorAt < Q.ERROR_PAUSE) then
         pendingAt = nil
         want("update")
     end

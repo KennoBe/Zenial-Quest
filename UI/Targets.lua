@@ -85,7 +85,6 @@ local function collectTargets()
         local entry = {npc = npc, talk = talk, step = step, yield = yield}
         list[#list + 1] = entry
         byNpc[npc] = entry
-        entry.mark = not talk and MARKS[#list] or nil
         entry.name = Tx.TargetName({"n", npc})
     end
     local zone = steps[1] and steps[1].site and steps[1].site.zone
@@ -93,7 +92,7 @@ local function collectTargets()
         if #list >= MAX_TARGETS then break end
         local step = steps[i]
         local here = not (zone and step.site and step.site.zone and step.site.zone ~= zone)   -- the same zone only
-        if step.kind == "O" and here then
+        if (step.kind == "O" or step.kind == "G") and here then
             local target = step.task and step.task.target
             local npc = npcOf(target)
             if npc then
@@ -107,6 +106,19 @@ local function collectTargets()
             end
         elseif (step.kind == "A" or step.kind == "T") and i == 1 then
             add(npcOf(step.site and step.site.who), true, step)
+        end
+    end
+    -- a creature keeps its mark while it stays in the list; new ones take the first free mark
+    local used = {}
+    for _, entry in ipairs(list) do
+        local old = not entry.talk and wanted.byNpc[entry.npc]
+        if old and old.mark and not used[old.mark] then entry.mark = old.mark; used[old.mark] = true end
+    end
+    for _, entry in ipairs(list) do
+        if not entry.talk and not entry.mark then
+            for _, mark in ipairs(MARKS) do
+                if not used[mark] then entry.mark = mark; used[mark] = true; break end
+            end
         end
     end
     for i = #more, 1, -1 do if byNpc[more[i]] then table.remove(more, i) end end
@@ -352,6 +364,8 @@ end
 
 -- Portrait of a creature: the model when the client can show it, else a theme icon.
 local function setPortrait(b, entry)
+    if b.portraitOf == entry.npc then return end               -- the model is not loaded anew on every update
+    b.portraitOf = entry.npc
     local shown = false
     if not b.model and CreateFrame then
         local ok, model = pcall(CreateFrame, "PlayerModel", nil, b)
@@ -427,9 +441,11 @@ local function updateItemButton(b)
     local id = b.itemId
     if not id then return end
     local count = call(C_Item and C_Item.GetItemCount, id) or call(GetItemCount, id)
+    if A.Secret(count) then count = nil end
     b.count:SetText(count and count > 1 and tostring(count) or "")
     if b.cooldown and b.cooldown.SetCooldown then
         local start, duration = itemCooldown(id)
+        if A.Secret(start) or A.Secret(duration) then return end           -- withheld in combat: the swipe stays as it is
         if start and duration and duration > 0 then b.cooldown:SetCooldown(start, duration)
         elseif b.cooldown.Clear then b.cooldown:Clear() end
     end
@@ -586,7 +602,7 @@ end
 function Strip.Height() return appliedHeight end
 
 function Strip.Refresh()
-    if Q.status == "ready" then
+    if Q.status == "ready" and Q.Current() then
         wanted.list, wanted.byNpc, wanted.more = collectTargets()
         items = collectItems()
     else
@@ -601,11 +617,11 @@ local function onEvent(_, event)
     if event == "GROUP_ROSTER_UPDATE" or event == "PARTY_LEADER_CHANGED" then apply()        -- mark line on or off
     elseif event == "PLAYER_REGEN_ENABLED" then
         if pending then
-            if Q.status == "ready" then items = collectItems() end
+            if Q.status == "ready" and Q.Current() then items = collectItems() end
             apply()
         end
     elseif event == "BAG_UPDATE_DELAYED" then
-        if Q.status == "ready" then items = collectItems() end
+        if Q.status == "ready" and Q.Current() then items = collectItems() end
         apply()
     elseif event == "BAG_UPDATE_COOLDOWN" then
         for _, b in ipairs(itemButtons) do if b:IsShown() then updateItemButton(b) end end

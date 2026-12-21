@@ -806,7 +806,7 @@ local function fillCard(card, step, width)
     local y = STRIP_Y
     local room = stripHeight()
     if room > 0 then y = y + room + 6 end
-    local where = step.kind ~= "O" and whereText(step) or nil
+    local where = step.kind ~= "O" and whereText(step) or nil     -- an objective names its quest in the small line
     frame.where:SetText(where or ""); frame.where:SetShown(where ~= nil)
     if where then put(frame.where, card, LEFT_X, y, RIGHT_X); y = y + LINE_H end
     local goals, preview = goalsOf(step)
@@ -815,7 +815,12 @@ local function fillCard(card, step, width)
         for _, o in ipairs(goals) do if not o.finished then all = false end end
         if all then goals = {{text = L.allGoalsDone, done = 0, need = 0, finished = true}} end
     end
-    local own = step.kind == "O" and step.obj and goals[step.obj] or nil   -- the objective the step is about
+    local own, ownAt                                         -- the objective the step is about
+    if step.kind == "O" and step.obj then
+        for i, o in ipairs(goals) do
+            if (o.index or i) == step.obj then own, ownAt = o, i; break end
+        end
+    end
     if own and own.need > 0 and not preview then
         fillProgress(card, y + 2, width, own)
         y = y + 2 + MAIN_H + 6
@@ -825,7 +830,7 @@ local function fillCard(card, step, width)
     local shown = 0
     for i, o in ipairs(goals) do
         if shown >= MAX_OBJECTIVES then break end
-        if not (own and i == step.obj) then
+        if i ~= ownAt then
             shown = shown + 1
             fillGoal(card, shown, y, o, preview and "preview" or "open")
             y = y + LINE_H

@@ -82,6 +82,10 @@ NS.Labels = {
     allGoalsDone = tr("Alle Ziele erledigt", "All objectives done"),
     goalPlace = tr("Ort aufsuchen", "Go to the place"),
     goalUnknown = tr("Ziel", "Objective"),
+    -- path window
+    pathQuests = tr("%d Quests", "%d quests"),
+    offPathCount = tr("Nicht im Pfad (%d)", "Not in the path (%d)"),
+    bringBack = tr("Zurückholen", "Take back"),
 }
 local L = NS.Labels
 

@@ -5,14 +5,17 @@ local Q, L, Form = NS.Quest, NS.Labels, NS.Form
 local UI = NS.UI or {}
 NS.UI = UI
 
-local DEFAULT = {goal = "schnell", dungeons = false, elite = false, classQuests = true, stepBarShown = true, mapLineShown = true}
+local DEFAULT = {goal = "schnell", dungeons = false, elite = false, classQuests = true, stepBarShown = true, mapLineShown = true, targetsShown = true,
+    markTargets = true, arrowShown = true}
+
+local UI_KEYS = {stepBarShown = true, mapLineShown = true, targetsShown = true, markTargets = true, arrowShown = true}
 
 local function context()
     return {
         tr = function(value) return value end,
         default = function(key) return DEFAULT[key] end,
         read = function(key)
-            if key == "stepBarShown" or key == "mapLineShown" then return Q.db.ui[key] ~= false end
+            if UI_KEYS[key] then return Q.db.ui[key] ~= false end
             return Q.Option(key)
         end,
         write = function(key, value)
@@ -22,6 +25,12 @@ local function context()
             elseif key == "mapLineShown" then
                 Q.db.ui.mapLineShown = value
                 if NS.MapLine then NS.MapLine.Refresh() end
+            elseif key == "arrowShown" then
+                Q.db.ui.arrowShown = value
+                if UI.Arrow and UI.Arrow.Refresh then UI.Arrow.Refresh() end
+            elseif key == "targetsShown" or key == "markTargets" then
+                Q.db.ui[key] = value
+                if UI.ActionStrip and UI.ActionStrip.Refresh then UI.ActionStrip.Refresh() end
             else
                 Q.SetOption(key, value)         -- plans anew; the path window follows through Q.OnChange
             end
@@ -44,5 +53,8 @@ function UI.BuildSettings(page, view)
     form:Card()
     form:Toggle({key = "stepBarShown", label = L.showStepBar})
     form:Toggle({key = "mapLineShown", label = L.showMapLine})
+    form:Toggle({key = "arrowShown", label = L.showArrow})
+    form:Toggle({key = "targetsShown", label = L.showTargets})
+    form:Toggle({key = "markTargets", label = L.markTargets})
     form:Buttons({{text = L.resetSkips, onClick = function() Q.ResetSkips() end}})
 end

@@ -3,7 +3,7 @@
 ## Notes: Levelling path computed from the quest data: next step, map line, quests left out and why
 ## Notes-deDE: Levelpfad aus den Questdaten: nächster Schritt, Linie auf der Karte, ausgelassene Quests mit Grund
 ## Author: ZENIAL
-## Version: 0.1.0-alpha.2
+## Version: 0.2.0-alpha.1
 ## SavedVariables: ZenialQuestDB, ZenialMinimapDB
 ## IconTexture: Interface\AddOns\ZenialQuest\Media\Icon.tga
 ## X-License: GPL-3.0
@@ -13,6 +13,7 @@ Adapter.lua
 Data\Horde.lua
 Data\Alliance.lua
 Data\StartPaths.lua
+Data\Blocks.lua
 Logic\World.lua
 Logic\Planner.lua
 Logic\Route.lua
@@ -27,5 +28,7 @@ UI\StepBar.lua
 UI\PathWindow.lua
 UI\Settings.lua
 UI\MapLine.lua
+UI\Targets.lua
+UI\Arrow.lua
 Launcher.lua
 LauncherSpec.lua

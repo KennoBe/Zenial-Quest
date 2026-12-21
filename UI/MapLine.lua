@@ -1,14 +1,18 @@
 local _, NS = ...
--- Path line on the world map: numbered points for the next steps and a red line through them, starting at the
--- player. Own frames on the map canvas (as in probe ZQ-P06); no Blizzard map frame, pin or tracker is changed.
+-- Path on the world map: a thin line from the player through the next steps, a small numbered pin per step. Own frames
+-- on the map canvas (as in probe ZQ-P06); no Blizzard map frame, pin or tracker is changed. Pins and line keep their
+-- size on the screen at every zoom: the canvas scales with the zoom, so pins take 1 / scale and the line thickness
+-- is divided by it. Pins that would touch merge into one with the range of their numbers.
 -- Nothing is computed while the map is closed (its canvas has size 0 then). On OpenMap's stitched map, points of
 -- neighbouring zones are placed through OpenMapAPI, above its art (same approach as the Community map pins).
 local Q, A, T = NS.Quest, NS.Adapter, NS.Texts
-local Theme = NS.Theme
+local Theme, K = NS.Theme, NS.Kit
 
 local MAX_POINTS = 10
 local TICK = 0.25               -- seconds between two looks at the open map (map change, resize, player moved)
-local SIZE, SIZE_CURRENT = 18, 26
+local PIN = 14                  -- pin size on the screen
+local THICKNESS = 2             -- line width on the screen
+local MERGE = 16                -- pins closer than this many screen pixels become one
 
 local M = {}
 NS.MapLine = M
@@ -24,12 +28,9 @@ local function call(fn, ...)
     return nil
 end
 
-local function color(key, r, g, b)
-    if Theme and Theme.PaletteColor then return Theme.PaletteColor(key) end
-    return r, g, b, 1
-end
-
 local function number(v) return type(v) == "number" and v == v and v or nil end
+
+local function UI() return NS.UI or {} end
 
 -- ------------------------------------------------------------------ OpenMap
 local function openMap()
@@ -55,35 +56,62 @@ local function project(from, x, y, shown)
     return px, py
 end
 
+-- Zoom of the canvas: the map's own, else its scroll container's (OpenMap zooms the same canvas).
+local function canvasScale(map)
+    local scale = number(call(map.GetCanvasScale, map))
+    if not scale then
+        local container = map.ScrollContainer
+        scale = container and number(call(container.GetCanvasScale, container))
+    end
+    return scale and scale > 0 and scale or 1
+end
+
 -- ------------------------------------------------------------------ frames
 local function showTip(pin)
-    local step = pin.step
-    if not step or not GameTooltip then return end
-    GameTooltip:SetOwner(pin, "ANCHOR_RIGHT")
-    GameTooltip:AddLine(T.StepTitle(step), 1, 1, 1)
-    local detail = T.StepDetail(step)
-    if detail then GameTooltip:AddLine(detail, .75, .75, .75) end
-    GameTooltip:Show()
+    local tip = _G.GameTooltip
+    local members = pin.steps
+    if not members or not tip then return end
+    if #members == 1 then return UI().StepTooltip(pin, members[1].step) end
+    tip:SetOwner(pin, "ANCHOR_RIGHT")
+    for _, m in ipairs(members) do
+        tip:AddLine(m.n .. ". " .. T.StepTitle(m.step), Theme.PaletteColor("text"))
+    end
+    tip:Show()
+end
+
+local function onClick(pin)
+    local first = pin.steps and pin.steps[1]
+    if not first then return end
+    local step = first.step
+    if step.quest and type(IsShiftKeyDown) == "function" and IsShiftKeyDown() then
+        return UI().InsertQuestLink(step.quest)
+    end
+    UI().StepWaypoint(step)
+    if UI().FocusStep then UI().FocusStep(step) end
 end
 
 local function newPin(index)
-    local pin = CreateFrame("Frame", nil, holder)
+    local pin = CreateFrame("Button", nil, holder)
+    pin:RegisterForClicks("LeftButtonUp")
     pin:EnableMouse(true)
-    pin.dot = pin:CreateTexture(nil, "ARTWORK")
-    pin.dot:SetAllPoints()
-    pin.dot:SetAtlas("WhiteCircle-RaidBlips")
-    pin.label = pin:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    pin.label:SetPoint("CENTER")
+    pin.ring = pin:CreateTexture(nil, "ARTWORK")
+    pin.ring:SetAllPoints()
+    call(pin.ring.SetAtlas, pin.ring, "WhiteCircle-RaidBlips")
+    Theme.Tint(pin.ring, "SetVertexColor", "gold")
+    pin.dot = pin:CreateTexture(nil, "OVERLAY")
+    pin.dot:SetPoint("TOPLEFT", pin, "TOPLEFT", 1, -1); pin.dot:SetPoint("BOTTOMRIGHT", pin, "BOTTOMRIGHT", -1, 1)
+    call(pin.dot.SetAtlas, pin.dot, "WhiteCircle-RaidBlips")
+    pin.label = K.Text(pin, "", "overline", "goldText")
+    pin.label:SetPoint("CENTER", pin, "CENTER", 0, 0); pin.label:SetJustifyH("CENTER")
     pin:SetScript("OnEnter", showTip)
-    pin:SetScript("OnLeave", function() if GameTooltip then GameTooltip:Hide() end end)
+    pin:SetScript("OnLeave", function() UI().HideTooltip() end)
+    pin:SetScript("OnClick", onClick)
     pins[index] = pin
     return pin
 end
 
 local function newLine(index)
     local line = holder:CreateLine()
-    line:SetThickness(3)
-    line:SetColorTexture(color("danger", .9, .33, .29))
     lines[index] = line
     return line
 end
@@ -112,32 +140,11 @@ local function hide()
 end
 
 -- ------------------------------------------------------------------ drawing
-local function place(frame, x, y, w, h)
-    frame:ClearAllPoints()
-    frame:SetPoint("CENTER", holder, "TOPLEFT", x * w, -y * h)
-end
-
-local function refresh()
-    local map = _G.WorldMapFrame
-    if type(map) ~= "table" or not map:IsShown() then return end   -- closed: nothing to compute
-    if not Q.db or Q.db.ui.mapLineShown == false or Q.status ~= "ready" then return hide() end
-    if A.Combat() then return end                                  -- frames are not touched in combat; the next tick draws
-    local canvas = call(map.GetCanvas, map)
-    local shown = number(call(map.GetMapID, map))
-    local w, h = canvas and number(call(canvas.GetWidth, canvas)), canvas and number(call(canvas.GetHeight, canvas))
-    if not shown or not w or not h or w <= 0 or h <= 0 then return hide() end
-    local data = Q.Data()
-    if not data then return hide() end
-    ensureHolder(canvas)
-
-    -- the line starts at the player when he is on (or, on OpenMap, next to) the shown map
-    local prevX, prevY
-    local mapID, px, py = A.Position()
-    if mapID and px then prevX, prevY = project(mapID, px, py, shown) end
-
-    local current = Q.Current()
-    local count, segments, index = 0, 0, 0
-    for _, step in ipairs(Q.Steps()) do
+-- Steps of the path that lie on the shown map, with their position (0..1 of the canvas), in path order. `gap` marks a
+-- step that follows one on another map: no line runs across it.
+local function collect(shown, data)
+    local items, count, gap = {}, 0, false
+    for n, step in ipairs(Q.Steps()) do
         local site = step.site
         if site then
             count = count + 1
@@ -146,32 +153,101 @@ local function refresh()
             local x, y
             if zone and zone.m then x, y = project(zone.m, site.zx / 100, site.zy / 100, shown) end
             if x then
-                index = index + 1
-                local pin = pins[index] or newPin(index)
-                local isCurrent = step == current
-                local size = isCurrent and SIZE_CURRENT or SIZE
-                pin:SetSize(size, size)
-                pin.dot:SetVertexColor(color(isCurrent and "gold" or "danger", .9, .33, .29))
-                pin.label:SetText(count)
-                pin.step = step
-                place(pin, x, y, w, h)
-                pin:Show()
-                if prevX then
-                    segments = segments + 1
-                    local line = lines[segments] or newLine(segments)
-                    line:SetStartPoint("TOPLEFT", holder, prevX * w, -prevY * h)
-                    line:SetEndPoint("TOPLEFT", holder, x * w, -y * h)
-                    line:Show()
-                end
-                prevX, prevY = x, y
+                items[#items + 1] = {step = step, n = n, x = x, y = y, gap = gap}
+                gap = false
             else
-                prevX, prevY = nil, nil     -- no line across a step that is not on this map
+                gap = true
             end
         end
     end
-    for i = index + 1, #pins do pins[i]:Hide() end
+    return items
+end
+
+-- Pins closer than MERGE screen pixels share one cluster (the first one's position).
+local function cluster(items, w, h, scale)
+    local groups = {}
+    local reach = (MERGE / scale) ^ 2
+    for _, item in ipairs(items) do
+        for _, g in ipairs(groups) do
+            local dx, dy = (item.x - g.x) * w, (item.y - g.y) * h
+            if dx * dx + dy * dy < reach then item.group = g; break end
+        end
+        if not item.group then
+            item.group = {x = item.x, y = item.y, steps = {}}
+            groups[#groups + 1] = item.group
+        end
+        local g = item.group
+        g.steps[#g.steps + 1] = item
+    end
+    return groups
+end
+
+local function refresh()
+    local map = _G.WorldMapFrame
+    if type(map) ~= "table" or not map:IsShown() then return end   -- closed: nothing to compute
+    if not Q.db or Q.db.ui.mapLineShown == false or Q.status ~= "ready" then return hide() end
+    if A.Combat() then return end                                  -- frames are not created in combat; the next tick draws
+    local canvas = call(map.GetCanvas, map)
+    local shown = number(call(map.GetMapID, map))
+    local w, h = canvas and number(call(canvas.GetWidth, canvas)), canvas and number(call(canvas.GetHeight, canvas))
+    if not shown or not w or not h or w <= 0 or h <= 0 then return hide() end
+    local data = Q.Data()
+    if not data then return hide() end
+    ensureHolder(canvas)
+    local scale = canvasScale(map)
+    local pinScale = 1 / scale
+
+    -- the line starts at the player when he is on (or, on OpenMap, next to) the shown map
+    local playerX, playerY
+    local mapID, px, py = A.Position()
+    if mapID and px then playerX, playerY = project(mapID, px, py, shown) end
+
+    local current = Q.Current()
+    local items = collect(shown, data)
+    local groups = cluster(items, w, h, scale)
+
+    for index, g in ipairs(groups) do
+        local pin = pins[index] or newPin(index)
+        local first, last = g.steps[1].n, g.steps[1].n
+        local isCurrent = false
+        for _, member in ipairs(g.steps) do
+            first, last = math.min(first, member.n), math.max(last, member.n)
+            if member.step == current then isCurrent = true end
+        end
+        local label = first == last and tostring(first) or (first .. "–" .. last)
+        pin:SetScale(pinScale)
+        pin:SetSize(first == last and PIN or math.max(PIN, #(first .. "" .. last) * 6 + 8), PIN)
+        Theme.Tint(pin.dot, "SetVertexColor", isCurrent and "gold" or "panel")
+        Theme.Tint(pin.label, "SetTextColor", isCurrent and "primaryText" or "goldText")
+        pin.label:SetText(label)
+        pin.steps = g.steps
+        pin:ClearAllPoints()
+        -- offsets count in the pin's own (scaled) units
+        pin:SetPoint("CENTER", holder, "TOPLEFT", g.x * w * scale, -g.y * h * scale)
+        pin:Show()
+    end
+    for i = #groups + 1, #pins do pins[i]:Hide() end
+
+    -- the line: player -> current step in gold, later segments dimmer; none inside a cluster or across another map
+    local segments = 0
+    local prevX, prevY, prevGroup = playerX, playerY, nil
+    for _, item in ipairs(items) do
+        if item.gap then prevX, prevY, prevGroup = nil, nil, nil end
+        local g = item.group
+        if prevX and g ~= prevGroup then
+            segments = segments + 1
+            local line = lines[segments] or newLine(segments)
+            local toCurrent = prevGroup == nil and item.step == current
+            line:SetThickness(THICKNESS * pinScale)
+            line:SetColorTexture(Theme.PaletteColor(toCurrent and "gold" or "goldDim", toCurrent and 0.75 or 0.5))
+            line:SetStartPoint("TOPLEFT", holder, prevX * w, -prevY * h)
+            line:SetEndPoint("TOPLEFT", holder, g.x * w, -g.y * h)
+            line:Show()
+        end
+        prevX, prevY, prevGroup = g.x, g.y, g
+    end
     for i = segments + 1, #lines do lines[i]:Hide() end
-    drawn = index
+    drawn = #groups
 end
 
 function M.Refresh() return refresh() end
@@ -186,9 +262,13 @@ driver:SetScript("OnUpdate", function(_, elapsed)
     waited = waited + elapsed
     local map = _G.WorldMapFrame
     if type(map) ~= "table" then return end     -- the map may load later
-    if not hooked and type(map.HookScript) == "function" then
+    if not hooked and type(map.HookScript) == "function" and not A.Combat() then
         hooked = true
         map:HookScript("OnShow", function() refresh() end)
+        -- zooming changes the canvas scale: pins and line follow at once
+        if type(hooksecurefunc) == "function" and type(map.OnCanvasScaleChanged) == "function" then
+            hooksecurefunc(map, "OnCanvasScaleChanged", function() refresh() end)
+        end
     end
     if waited < TICK or not map:IsShown() then return end
     waited = 0

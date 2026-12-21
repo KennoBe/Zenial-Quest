@@ -3,7 +3,7 @@ local addonName, NS = ...
 -- Q.OnChange; it never calls the planner itself.
 --
 -- Q.status        "loading" | "planning" | "ready" | "nodata" (no data for the faction) | "nostart" (no start path
---                 for the race, e.g. Skyborne) | "toohigh" (above the levels the path covers) | "error"
+--                 for the race, e.g. Skyborne) | "toohigh" (no start path or zone block fits the level) | "error"
 -- Q.route         the Route (Logic/Route.lua) once planned: route.steps, route.offPath, route.seconds
 -- Q.Steps(), Q.Current(), Q.OffPath()
 -- Q.Option(key) / Q.SetOption(key, value)   goal ("schnell" | "komplett"), dungeons, elite, classQuests
@@ -57,10 +57,10 @@ end
 function Q.Option(key) return Q.db and Q.db.settings[key] end
 
 -- The saved order belongs to one goal, one set of switches and one data revision.
-local function orderTag(data)
+local function orderTag(data, section)
     local s = Q.db.settings
     return table.concat({tostring(s.goal), tostring(s.dungeons), tostring(s.elite), tostring(s.classQuests),
-        tostring(data and data.revision)}, "|")
+        tostring(data and data.revision), tostring(section and section.key)}, "|")
 end
 
 -- ------------------------------------------------------------------ state of the game
@@ -102,12 +102,16 @@ local function planJob()
     local state, p = readState(turnedIn)
     local data = p.faction and NS.Data and NS.Data[p.faction]
     if not data then setStatus("nodata"); return end
-    if not NS.Route.FindStart(p.faction, p.race) then setStatus("nostart"); return end
-    if (p.level or 1) > NS.Route.MAX_QUEST_LEVEL then Q.route = nil; setStatus("toohigh"); return end
-    setStatus("planning")
-    local tag = orderTag(data)
     local s = Q.db.settings
-    local route = NS.Route.New({faction = p.faction, race = p.race, class = p.class, goal = s.goal,
+    local section = NS.Route.FindSection({faction = p.faction, race = p.race, goal = s.goal, state = state})
+    if not section then
+        Q.route = nil
+        setStatus(NS.Route.FindStart(p.faction, p.race) and "toohigh" or "nostart")
+        return
+    end
+    setStatus("planning")
+    local tag = orderTag(data, section)
+    local route = NS.Route.New({faction = p.faction, race = p.race, class = p.class, goal = s.goal, section = section,
         dungeons = s.dungeons, elite = s.elite, classQuests = s.classQuests,
         skipQuests = Q.char.skipQuests, skipSteps = Q.char.skipSteps,
         order = Q.char.orderTag == tag and Q.char.order or nil, yield = slice, state = state})
@@ -122,7 +126,10 @@ end
 local function updateJob()
     if not Q.route then return planJob() end
     local state, p = readState(turnedIn)
-    if (p.level or 1) > NS.Route.MAX_QUEST_LEVEL then Q.route = nil; setStatus("toohigh"); return end
+    -- another start path or zone block fits now (level up, the block is done, another zone): plan anew
+    local section = NS.Route.FindSection({faction = p.faction, race = p.race, goal = Q.db.settings.goal, state = state,
+        current = Q.route.section and Q.route.section.key})
+    if not section or not Q.route.section or section.key ~= Q.route.section.key then return planJob() end
     Q.route:Update(state)
     Q.char.order = Q.route:Keys()
     notify("update")

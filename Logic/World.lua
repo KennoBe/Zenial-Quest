@@ -132,6 +132,7 @@ function W.New(data, opts)
     self.zones = setOf(opts.zones or {14, 1637, 17})
     self.sortOnly = opts.sortOnly and setOf(opts.sortOnly) or nil
     self.maxQuestLevel = opts.maxQuestLevel or 20
+    self.minQuestLevel = opts.minQuestLevel or 0      -- lower quests are left out silently, unless one is a prerequisite
     self.withDungeons, self.withElite = opts.dungeons and true or false, opts.elite and true or false
     self.completed = opts.completed or {}
     self.active = opts.active or {}
@@ -185,20 +186,51 @@ end
 -- World rectangle of every zone, fitted from its places (zone percent against yards).
 function World:_fitBounds()
     self.bounds = {}
-    for z in pairs(self.zones) do
-        local px, py, pwx, pwy = {}, {}, {}, {}
-        for _, p in ipairs(self.places) do
-            if p[PL_Z] == z and not truthy(p[PL_D]) then
-                px[#px + 1], py[#py + 1], pwx[#pwx + 1], pwy[#pwy + 1] = p[PL_X], p[PL_Y], p[PL_WX], p[PL_WY]
-            end
-        end
-        if #px >= 2 then
-            local maxx, bx = ols(py, pwx)
-            local maxy, by = ols(px, pwy)
-            local zone = self.data.zones[z]
-            self.bounds[z] = {maxx + 100 * bx, maxy + 100 * by, maxx, maxy, zone and zone.c}
+    for z in pairs(self.zones) do self:_fitZone(z) end
+end
+
+function World:_fitZone(z)
+    local px, py, pwx, pwy = {}, {}, {}, {}
+    for _, p in ipairs(self.places) do
+        if p[PL_Z] == z and not truthy(p[PL_D]) then
+            px[#px + 1], py[#py + 1], pwx[#pwx + 1], pwy[#pwy + 1] = p[PL_X], p[PL_Y], p[PL_WX], p[PL_WY]
         end
     end
+    if #px >= 2 then
+        local maxx, bx = ols(py, pwx)
+        local maxy, by = ols(px, pwy)
+        local zone = self.data.zones[z]
+        self.bounds[z] = {maxx + 100 * bx, maxy + 100 * by, maxx, maxy, zone and zone.c}
+    else
+        self.bounds[z] = false
+    end
+end
+
+-- World yards, continent and zone of a point on any map of the game (x, y 0..1), not only the zones of this world:
+-- for arrow and distance when the character is outside the region. The fit of a new zone runs once (one pass over
+-- the places). nil for maps without a zone of the data set (instances, the continent maps).
+function World:PosOnMap(mapID, x, y)
+    if not (mapID and x and y) then return nil end
+    self._mapZone = self._mapZone or {}
+    local z = self._mapZone[mapID]
+    if z == nil then
+        z = false
+        for zid, rec in pairs(self.data.zones) do
+            if rec.m == mapID then z = zid; break end
+        end
+        self._mapZone[mapID] = z
+    end
+    if not z then return nil end
+    if self.bounds[z] == nil then self:_fitZone(z) end
+    local wx, wy = self:WorldPos(z, x * 100, y * 100)
+    if not wx then return nil end
+    return wx, wy, self.data.zones[z].c, z
+end
+
+-- Continent of a site (zone of the data set), nil when unknown.
+function World:Continent(zone)
+    local rec = self.data.zones[zone]
+    return rec and rec.c
 end
 
 -- Zone of the data set (area id) for a map id of the game (C_Map), only zones of this world.
@@ -407,6 +439,30 @@ function World:_build()
     for _, qid in ipairs(self.allIds) do
         for _, c in ipairs(self.q[qid].ch or {}) do children[c] = qid end
     end
+    -- quests below minQuestLevel that a quest of the level range needs first (prerequisites, main quests)
+    local needed = {}
+    if self.minQuestLevel > 0 then
+        local function mark(qid)
+            if needed[qid] then return end
+            needed[qid] = true
+            local rec = self.q[qid]
+            if not rec then return end
+            for _, p in ipairs(rec.pg or {}) do mark(p) end
+            for _, p in ipairs(rec.ps or {}) do mark(p) end
+            local parent = or2(rec.pa, children[qid])
+            if parent then mark(parent) end
+        end
+        for _, qid in ipairs(wanted) do
+            local rec = self.q[qid]
+            if (rec.l or 1) >= self.minQuestLevel then
+                for _, p in ipairs(rec.pg or {}) do mark(p) end
+                for _, p in ipairs(rec.ps or {}) do mark(p) end
+                local parent = or2(rec.pa, children[qid])
+                if parent then mark(parent) end
+            end
+        end
+    end
+    self.neededLow = needed
     local built = {}
     local completed = self.completed
     for _, qid in ipairs(wanted) do
@@ -542,6 +598,7 @@ function World:_makeQuest(qid, rec, children)
         end
     end
     if #acc.sites == 0 then return nil, "" end                       -- starts outside the region
+    if quest.level < self.minQuestLevel and not self.neededLow[qid] and not self.active[qid] then return nil, "" end
     if quest.level > self.maxQuestLevel then
         return nil, string.format("später (Queststufe %d)", quest.level), "level", quest.level
     end
@@ -713,15 +770,17 @@ function World:_link()
             edge(o, quest.turnin)
         end
         edge(quest.accept, quest.turnin)
+        -- a prerequisite or main quest that is done already or only in the log is not in the world: no edge
         for _, p in ipairs(quest.pre_group or {}) do
-            edge(quests[p].turnin, quest.accept)
+            if quests[p] then edge(quests[p].turnin, quest.accept) end
         end
         if truthy(quest.pre_single) then
             edge(quests[math.min(unpack(quest.pre_single))].turnin, quest.accept)
         end
-        if truthy(quest.parent) then
-            edge(quests[quest.parent].accept, quest.accept)
-            edge(quest.turnin, quests[quest.parent].turnin)
+        local parent = truthy(quest.parent) and quests[quest.parent]
+        if parent then
+            edge(parent.accept, quest.accept)
+            edge(quest.turnin, parent.turnin)
         end
     end
     -- breadcrumbs (bc/br) and next-in-chain (nx): the earlier quest is turned in before the later one is accepted;

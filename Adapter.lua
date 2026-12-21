@@ -173,3 +173,59 @@ function A.Print(text)
     local frame = _G.DEFAULT_CHAT_FRAME
     if frame and type(frame.AddMessage) == "function" then call(frame.AddMessage, frame, "|cffd4a017ZENIAL Quest|r " .. text) end
 end
+
+-- ---- UI round 2: objective texts, quest log, quest tooltip, map names (display and clicks only)
+
+-- Objective lines of a quest in the log, in the game's language (display only): {{text, done, need, finished, type}}.
+function A.QuestObjectives(id)
+    local list = call(api(C_QuestLog, "GetQuestObjectives"), id)
+    local out = {}
+    if type(list) ~= "table" then return out end
+    for _, o in ipairs(list) do
+        if type(o) == "table" and type(o.text) == "string" and o.text ~= "" then
+            out[#out + 1] = {text = o.text, done = num(o.numFulfilled) or 0, need = num(o.numRequired) or 0,
+                finished = o.finished == true, type = type(o.type) == "string" and o.type or ""}
+        end
+    end
+    return out
+end
+
+-- Whether the quest is in the log now.
+function A.InLog(id)
+    if not num(id) then return false end
+    local index = num(call(api(C_QuestLog, "GetLogIndexForQuestID"), id)) or num(call(_G.GetQuestLogIndexByID, id))
+    if index and index > 0 then return true end
+    return call(api(C_QuestLog, "IsOnQuest"), id) == true
+end
+
+-- Opens the quest in the game's quest log (on the player's click, out of combat only). True when a call was made.
+function A.OpenQuest(id)
+    if A.Combat() or not num(id) then return false end
+    if type(_G.QuestMapFrame_OpenToQuestDetails) == "function" then
+        return pcall(_G.QuestMapFrame_OpenToQuestDetails, id)
+    end
+    local index = num(call(api(C_QuestLog, "GetLogIndexForQuestID"), id))
+    if index and type(_G.QuestLog_OpenToQuest) == "function" then return pcall(_G.QuestLog_OpenToQuest, index) end
+    return false
+end
+
+-- Opens the world map on a map of the game.
+function A.OpenMap(mapID)
+    if not num(mapID) then return false end
+    if type(_G.OpenWorldMap) == "function" then return pcall(_G.OpenWorldMap, mapID) end
+    return false
+end
+
+-- Name of a map in the client's language (language independent lookup by id).
+function A.MapName(mapID)
+    local info = call(api(C_Map, "GetMapInfo"), mapID)
+    local name = type(info) == "table" and info.name
+    if type(name) == "string" and name ~= "" then return name end
+    return nil
+end
+
+-- The game's own quest tooltip on `tip`; false when the client refuses the link.
+function A.QuestTooltip(tip, id)
+    if type(tip) ~= "table" or type(tip.SetHyperlink) ~= "function" or not num(id) then return false end
+    return pcall(tip.SetHyperlink, tip, "quest:" .. id) == true
+end

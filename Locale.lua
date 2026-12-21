@@ -31,7 +31,13 @@ NS.Labels = {
     planning = tr("Pfad wird berechnet …", "Working out the path …"),
     nodata = tr("Keine Questdaten für diese Fraktion.", "No quest data for this faction."),
     nostart = tr("Für dieses Volk gibt es noch keinen Pfad.", "No path for this race yet."),
-    toohigh = tr("Der Pfad reicht bisher bis Stufe 20.", "The path goes up to level 20 so far."),
+    toohigh = tr("Für deine Stufe gibt es noch keinen Pfad.", "No path for your level yet."),
+    zeppelin = tr("Zeppelin nach %s", "Zeppelin to %s"),
+    ship = tr("Schiff nach %s", "Ship to %s"),
+    departure = tr("Abfahrt: %s", "Departure: %s"),
+    showTargets = tr("Ziele und Questgegenstände im Schrittfenster", "Targets and quest items in the step window"),
+    markTargets = tr("Gesuchte Gegner markieren", "Mark wanted enemies"),
+    showArrow = tr("Pfeil zum Ziel", "Arrow to the goal"),
     error = tr("Der Pfad konnte nicht berechnet werden.", "The path could not be worked out."),
     done = tr("Alles im Gebiet erledigt.", "Everything in the region is done."),
     -- settings
@@ -55,6 +61,10 @@ NS.Labels = {
     pathTime = tr("Dauer %d:%02d h", "Time %d:%02d h"),
     pathEnd = tr("am Ende Stufe %.1f", "level %.1f at the end"),
     pathEmpty = tr("Der Pfad ist leer.", "The path is empty."),
+    -- UI round 2 (StepBar, MapLine, PathWindow)
+    setWaypoint = tr("Wegpunkt setzen", "Set waypoint"),
+    skipStep = tr("Schritt auslassen", "Leave out step"),
+    skipQuest = tr("Quest auslassen", "Leave out quest"),
 }
 local L = NS.Labels
 
@@ -110,8 +120,23 @@ function T.TargetName(target)
 end
 
 -- Headline of a step: verb and quest (accept, turn in) or verb and target (objectives).
+-- Name of a zone of the data set: the game's own map name (language of the client), else the data set's.
+local function zoneName(zone)
+    local data = NS.Quest.Data()
+    local rec = data and data.zones[zone]
+    if not rec then return tostring(zone) end
+    local info = rec.m and C_Map and C_Map.GetMapInfo and C_Map.GetMapInfo(rec.m)
+    if info and info.name and info.name ~= "" then return info.name end
+    return NS.Text(rec.de or rec.n, rec.n) or tostring(zone)
+end
+T.ZoneName = zoneName
+
 function T.StepTitle(step)
     local task = step.task
+    if step.kind == "R" then
+        local tr = step.transport or {}
+        return string.format(tr.kind == "z" and L.zeppelin or L.ship, zoneName(tr.to and tr.to.zone))
+    end
     if step.kind == "A" then
         if task.unit == "item" then return L.startItem .. ": " .. (T.TargetName(task.target) or T.QuestName(step.quest)) end
         return L.accept .. ": " .. T.QuestName(step.quest)
@@ -127,6 +152,7 @@ end
 
 -- Second line: who (accept, turn in) or which quest (objectives).
 function T.StepDetail(step)
+    if step.kind == "R" then return step.site and string.format(L.departure, zoneName(step.site.zone)) or nil end
     if step.kind == "O" then return T.QuestName(step.quest) end
     local who = step.site and step.site.who
     local name = who and T.TargetName(who)

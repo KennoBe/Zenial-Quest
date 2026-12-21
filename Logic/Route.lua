@@ -61,6 +61,73 @@ function R.FindStart(faction, race)
     return nil
 end
 
+local function hasOpen(steps, completed)
+    for _, key in ipairs(steps or {}) do
+        local qid = parseKey(key)
+        if qid and not completed[qid] then return true end
+    end
+    return false
+end
+
+-- Zone of the data set for a map id of the game, any zone (not only those of a world).
+local function dataZone(data, mapID)
+    if not (data and mapID) then return nil end
+    for z, rec in pairs(data.zones) do
+        if rec.m == mapID then return z end
+    end
+    return nil
+end
+R.DataZone = dataZone
+
+local function contains(list, value)
+    for _, v in ipairs(list or {}) do
+        if v == value then return true end
+    end
+    return false
+end
+
+-- The part of the path for the character: the start path of the race while the level is below its end and quests of
+-- it are open, else a zone block (Data/Blocks.lua) of the goal whose levels fit, the one with the character's zone
+-- first. nil when nothing fits (no blocks, or above all of them).
+-- input: faction, race, goal, state = {level, mapID, completed}, current = key of the section shown now (kept while
+-- it still fits, so walking into another zone does not swap the block)
+-- Returns {key, kind = "start" | "block", zones, lo, hi, from, to, steps, fastSteps}.
+function R.FindSection(input)
+    local st = input.state or {}
+    local level, completed = st.level or 1, st.completed or {}
+    local goal = input.goal == "komplett" and "komplett" or "schnell"
+    local start = R.FindStart(input.faction, input.race)
+    if start then
+        local path = start.goals[goal] or start.goals.schnell
+        if path and level < path.level and hasOpen(path.steps, completed) then
+            local fast = start.goals.schnell
+            return {key = "start", kind = "start", zones = start.zones, lo = 0, hi = R.MAX_QUEST_LEVEL, from = 1,
+                to = path.level, steps = path.steps, fastSteps = fast and fast.steps or nil}
+        end
+    end
+    local set = NS.Blocks and NS.Blocks[input.faction]
+    local chain = set and set.goals and (set.goals[goal] or set.goals.schnell)
+    if not chain then return nil end
+    local zone = dataZone(NS.Data and NS.Data[input.faction], st.mapID)
+    local best, bestScore
+    for i, b in ipairs(chain) do
+        if b.from <= level + 1 and b.to > level - 3 and hasOpen(b.steps, completed) then
+            if input.current == goal .. i then best = i; break end
+            local score = (contains(b.zones, zone) and 0 or 10) + ((level >= b.from and level < b.to) and 0 or 5) + i / 100
+            if not bestScore or score < bestScore then best, bestScore = i, score end
+        end
+    end
+    if not best then                                -- above the blocks done so far: the next one with open quests
+        for i, b in ipairs(chain) do
+            if b.to > level and b.from <= level + 3 and hasOpen(b.steps, completed) then best = i; break end
+        end
+    end
+    if not best then return nil end
+    local b = chain[best]
+    return {key = goal .. best, kind = "block", zones = b.zones, lo = b.lo, hi = b.hi, from = b.from, to = b.to,
+        steps = b.steps, fastSteps = goal == "schnell" and b.steps or nil}
+end
+
 function R.New(input)
     local self = setmetatable({}, Route)
     self.input = input
@@ -81,15 +148,16 @@ function Route:_world()
     local input = self.input
     local data = NS.Data and NS.Data[input.faction]
     assert(data, "Route: no data for the faction")
-    local start, name = R.FindStart(input.faction, input.race)
-    self.start, self.startName = start, name
-    local zones = start and start.zones or {}
+    local section = input.section or R.FindSection({faction = input.faction, race = input.race, goal = input.goal,
+        state = self.state}) or {key = "none", kind = "none", zones = {}, steps = {}}
+    self.section = section
+    local zones = section.zones or {}
     local active = {}
     for qid in pairs(self.state.log or {}) do active[qid] = true end
     local class = input.class
     if input.classQuests == false then class = 0 end
     self.world = NS.World.New(data, {race = input.race, class = class, zones = zones,
-        maxQuestLevel = R.MAX_QUEST_LEVEL, dungeons = input.dungeons, elite = input.elite,
+        maxQuestLevel = section.hi or R.MAX_QUEST_LEVEL, minQuestLevel = section.lo or 0, dungeons = input.dungeons, elite = input.elite,
         completed = self.state.completed or {}, active = active})
     self.planner = NS.Planner.New(self.world, {live = true, yield = input.yield, yieldEvery = input.yieldEvery})
 end
@@ -197,11 +265,9 @@ function Route:_insert(seq, quests)
     return seq
 end
 
--- Steps of the start path of the goal.
+-- Steps of the planned order of the section (start path or zone block) for the goal.
 function Route:_startSteps()
-    local goals = self.start and self.start.goals
-    local path = goals and (goals[self.input.goal] or goals.schnell)
-    return path and path.steps or {}
+    return self.section and self.section.steps or {}
 end
 
 -- The base order: the saved one, else the start path of the goal.
@@ -214,9 +280,10 @@ end
 -- Quests of the world that the start path of goal "schnell" left out on purpose (slower than grinding).
 function Route:_slowSet()
     local slow = {}
-    if self.input.goal == "komplett" or not self.start then return slow end
+    local fast = self.section and self.section.fastSteps
+    if self.input.goal == "komplett" or not fast then return slow end
     local inPath = {}
-    for _, key in ipairs((self.start.goals.schnell or {}).steps or {}) do
+    for _, key in ipairs(fast) do
         local qid = parseKey(key)
         if qid then inPath[qid] = true end
     end
@@ -299,6 +366,39 @@ function Route:Improve(passes)
     return false
 end
 
+-- A ship or zeppelin when the character is on the other continent than the first step: the transport with the
+-- shortest way from the character to its departure plus from its arrival to that step. nil when on the same
+-- continent or the position is unknown.
+function Route:_travelStep(steps)
+    local data, st = self.world.data, self.state
+    local here = dataZone(data, st.mapID)
+    local target
+    for _, step in ipairs(steps) do
+        if step.site then target = step.site; break end
+    end
+    if not (here and target and data.travel) then return nil end
+    local function continent(z) local rec = data.zones[z]; return rec and rec.c end
+    local from, to = continent(here), continent(target.zone)
+    if from == nil or to == nil or from == to then return nil end
+    local px, py = self.world:PosOnMap(st.mapID, st.x, st.y)
+    local places, best, bestDist = data.places, nil, nil
+    for _, t in ipairs(data.travel.transports or {}) do
+        for _, pair in ipairs({{t[4], t[5]}, {t[5], t[4]}}) do
+            local a, b = places[pair[1]], places[pair[2]]
+            if a and b and continent(a[1]) == from and continent(b[1]) == to then
+                local d = math.sqrt((b[4] - target.x) ^ 2 + (b[5] - target.y) ^ 2)
+                if px then d = d + math.sqrt((a[4] - px) ^ 2 + (a[5] - py) ^ 2) end
+                if not bestDist or d < bestDist then best, bestDist = {t, a, b}, d end
+            end
+        end
+    end
+    if not best then return nil end
+    local t, a, b = best[1], best[2], best[3]
+    return {key = "travel:" .. self.section.key, kind = "R", before = {},
+        site = {zone = a[1], zx = a[2], zy = a[3], x = a[4], y = a[5], kind = "transport"},
+        transport = {kind = t[2], seconds = t[3], to = {zone = b[1], zx = b[2], zy = b[3], x = b[4], y = b[5]}}}
+end
+
 -- Builds steps and offPath from the order and one simulation.
 function Route:_describe()
     local world, planner = self.world, self.planner
@@ -335,6 +435,8 @@ function Route:_describe()
             end
         end
     end
+    local travel = self:_travelStep(steps)
+    if travel and not (self.input.skipSteps or {})[travel.key] then table.insert(steps, 1, travel) end
     self.steps = steps
 
     -- not in the path

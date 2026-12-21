@@ -52,7 +52,7 @@ end
 
 local function newRow(content)
     local row = CreateFrame("Button", nil, content)
-    row:RegisterForClicks("LeftButtonUp")
+    row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     Th.StyleRow(row)
     row.num = K.Text(row, "", "caption", "muted")
     row.icon = K.Icon(row, "plus", 16, "gold")
@@ -63,12 +63,21 @@ local function newRow(content)
         if row.action then row.action() end
     end, "secondary")
     row.button:SetPoint("RIGHT", row, "RIGHT", -8, 0)
-    row:SetScript("OnClick", function(self)
-        -- shift-click puts the quest link into the chat line
-        if self.qid and type(IsShiftKeyDown) == "function" and IsShiftKeyDown() and type(ChatEdit_InsertLink) == "function" then
-            ChatEdit_InsertLink(Tx.QuestLink(self.qid))
+    -- same as the step window: tooltip, click (quest log or waypoint, shift = chat link), right-click menu
+    row:SetScript("OnClick", function(self, button)
+        if button == "RightButton" then
+            if self.step then UI.StepMenu(self, self.step) end
+        elseif self.step then
+            UI.StepClick(self.step)
+        elseif self.qid then
+            UI.StepClick(nil, self.qid)
         end
     end)
+    -- hooked: the row style keeps its own hover highlight
+    row:HookScript("OnEnter", function(self)
+        if self.step or self.qid then UI.StepTooltip(self, self.step, self.qid) end
+    end)
+    row:HookScript("OnLeave", function() UI.HideTooltip() end)
     return row
 end
 
@@ -77,7 +86,7 @@ local function place(fs, row, x, width, point)
 end
 
 local function fill(row, item, width)
-    row.qid, row.action = nil, nil
+    row.qid, row.step, row.action = nil, nil, nil
     row.num:SetText(""); row.icon:Hide(); row.detail:SetText(""); row.button:Hide()
     Th.Font(row.title, "body", "text")
     local kind, height, flat = item.kind, ROW_H, false
@@ -95,7 +104,7 @@ local function fill(row, item, width)
         row.title:SetText(K.Upper(item.text)); Th.Font(row.title, "overline", "goldDim")
     elseif kind == "step" then
         local step = item.step
-        row.qid = step.quest
+        row.qid, row.step = step.quest, step
         place(row.num, row, 8, 24); row.num:SetText(item.n)
         row.icon:ClearAllPoints(); row.icon:SetPoint("LEFT", row, "LEFT", 34, 0)
         Th.SetIcon(row.icon, iconOf(step), step.onTheWay and "dim" or "gold"); row.icon:Show()

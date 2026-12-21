@@ -6,10 +6,11 @@ local UI = NS.UI or {}
 NS.UI = UI
 
 local DEFAULT = {goal = "schnell", dungeons = false, elite = false, classQuests = true, stepBarShown = true, mapLineShown = true, targetsShown = true,
-    markTargets = true, arrowShown = true, autoAccept = false, autoTurnIn = false}
+    markTargets = true, arrowShown = true, autoAccept = false, autoTurnIn = false,
+    measureGrind = false}
 
 local UI_KEYS = {stepBarShown = true, mapLineShown = true, targetsShown = true, markTargets = true, arrowShown = true,
-    autoAccept = true, autoTurnIn = true}
+    autoAccept = true, autoTurnIn = true, measureGrind = true}
 
 local function context()
     return {
@@ -32,7 +33,7 @@ local function context()
             elseif key == "arrowShown" then
                 Q.db.ui.arrowShown = value
                 if UI.Arrow and UI.Arrow.Refresh then UI.Arrow.Refresh() end
-            elseif key == "autoAccept" or key == "autoTurnIn" then
+            elseif key == "autoAccept" or key == "autoTurnIn" or key == "measureGrind" then
                 Q.db.ui[key] = value
             elseif key == "targetsShown" or key == "markTargets" then
                 Q.db.ui[key] = value
@@ -65,4 +66,15 @@ function UI.BuildSettings(page, view)
     form:Toggle({key = "autoAccept", label = L.autoAccept})
     form:Toggle({key = "autoTurnIn", label = L.autoTurnIn})
     form:Buttons({{text = L.resetSkips, onClick = function() Q.ResetSkips() end}})
+    form:Card(L.preview)
+    form:Toggle({key = "measureGrind", label = L.measureGrind})
+    form:Note({text = function()
+        local lines = {}
+        for _, row in ipairs(NS.Measure and NS.Measure.Summary(5) or {}) do
+            lines[#lines + 1] = string.format(L.measuredRate, row.level, BreakUpLargeNumbers and
+                BreakUpLargeNumbers(math.floor(row.rate + 0.5)) or tostring(math.floor(row.rate + 0.5)), row.kills)
+        end
+        if #lines == 0 then return L.measuredNone end
+        return table.concat(lines, "\n")
+    end})
 end

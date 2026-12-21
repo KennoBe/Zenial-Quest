@@ -3,7 +3,7 @@
 ## Notes: Levelling path computed from the quest data: next step, map line, quests left out and why
 ## Notes-deDE: Levelpfad aus den Questdaten: nächster Schritt, Linie auf der Karte, ausgelassene Quests mit Grund
 ## Author: ZENIAL
-## Version: 0.2.0-alpha.6
+## Version: 0.2.0-alpha.7
 ## SavedVariables: ZenialQuestDB, ZenialMinimapDB
 ## IconTexture: Interface\AddOns\ZenialQuest\Media\Icon.tga
 ## X-License: GPL-3.0
@@ -19,6 +19,7 @@ Logic\Planner.lua
 Logic\Route.lua
 Core.lua
 AutoQuest.lua
+Measure.lua
 Theme.lua
 ThemeTokens.lua
 ThemeSkin.lua

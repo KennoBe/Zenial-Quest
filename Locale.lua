@@ -40,6 +40,10 @@ NS.Labels = {
     showArrow = tr("Pfeil zum Ziel", "Arrow to the goal"),
     autoAccept = tr("Quests des Pfads automatisch annehmen", "Accept path quests automatically"),
     autoTurnIn = tr("Quests des Pfads automatisch abgeben", "Turn in path quests automatically"),
+    preview = tr("Vorschau", "Preview"),
+    measureGrind = tr("EP beim Gegnertöten messen", "Measure XP from killing"),
+    measuredRate = tr("Stufe %d: %s EP pro Stunde aus %d Gegnern", "Level %d: %s XP per hour from %d enemies"),
+    measuredNone = tr("Noch keine Messwerte. Gezählt wird allein, ohne Erholungsbonus.", "No measurements yet. Counted solo, without rested bonus."),
     error = tr("Der Pfad konnte nicht berechnet werden.", "The path could not be worked out."),
     done = tr("Alles im Gebiet erledigt.", "Everything in the region is done."),
     -- settings

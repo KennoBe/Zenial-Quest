@@ -1,7 +1,8 @@
 local _, NS = ...
 -- Automatic accept and turn-in, only for quests of the path and only when switched on (both off by default). Shift held
 -- skips once. Never picks between rewards and never pays gold. Same flow as ZENIAL Utility's comfort helpers, which the
--- owner tested in Forever; when Utility's own switch for a step is on, Utility does that step and this module stays out.
+-- owner tested in Forever. ZENIAL Quest has the say (owner's word): while a switch here is on, Utility asks
+-- ZenialQuest.HandlesQuests(step) and leaves that step to this module.
 local Q = NS.Quest
 local AutoQuest = {}
 NS.AutoQuest = AutoQuest
@@ -15,14 +16,19 @@ end
 
 local function on(key) return Q.db and Q.db.ui and Q.db.ui[key] == true end
 
--- ZENIAL Utility does this step itself: its comfort module and the matching switch are on.
-local function utilityDoes(key)
-    local db = _G.ZenialUtilityDB
-    return type(db) == "table" and db.modComfort == true and db[key] == true
-end
+local function wantAccept() return on("autoAccept") end
+local function wantTurnIn() return on("autoTurnIn") end
 
-local function wantAccept() return on("autoAccept") and not utilityDoes("questAccept") end
-local function wantTurnIn() return on("autoTurnIn") and not utilityDoes("questTurnIn") end
+-- For other ZENIAL addons: true while ZENIAL Quest accepts ("accept") or hands in ("turnIn") itself (switch on and a
+-- path there; without a path the other addon keeps doing it).
+local public = type(_G.ZenialQuest) == "table" and _G.ZenialQuest or {}
+_G.ZenialQuest = public
+function public.HandlesQuests(step)
+    if Q.status ~= "ready" then return false end
+    if step == "accept" then return wantAccept() end
+    if step == "turnIn" then return wantTurnIn() end
+    return false
+end
 
 -- Quests the path picks up ("A") and hands in ("T").
 local function pathQuests(kind)

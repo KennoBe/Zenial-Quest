@@ -1,0 +1,940 @@
+local _, NS = ...
+-- ZENIAL Quest: simulator and route planner. Pure logic, no client calls. Port of prototype/zq_plan.py: same constants,
+-- same formulas, same search (build, reinsert, improve, prune).
+--
+-- Use:  local planner = NS.Planner.New(world, {startLevel = 1, seed = 1, yield = coroutine.yield})
+--       local seq = planner:Build()                      -- list of task ids (world.tasks index, 1-based)
+--       seq = planner:Improve(seq, 8)                    -- passes, stops early when a pass gains less than 5 s
+--       seq = planner:Prune(seq, 1.2)                    -- mode "schnell": drops quests slower than grinding
+--       local secs, level, xp, grind = planner:Simulate(seq, nil, trace, chosen)
+-- The route is an array of task ids. Simulate walks it with the character model and returns seconds, level as a
+-- float (level + progress), total XP and grind seconds. trace (optional array) receives one table per event with the
+-- field e = "travel", "hearth", "flightpoint", "bind", "grind", "dungeon", "accept", "objective", "turnin", "level",
+-- "done_on_the_way" plus t, task, site, level (as in the prototype). chosen (optional table) receives task id -> site.
+-- Task and site numbers are those of the World (1-based, see World.lua).
+--
+-- Time slices: the addon may compute only a few milliseconds per frame. opts.yield (optional) is called after every
+-- opts.yieldEvery-th simulation (default 1) and inside the neighbour search of New; the addon calls coroutine.yield()
+-- in it and resumes the coroutine next frame. A slice is therefore at most one simulation (plus the work between two
+-- simulations). Without opts.yield everything runs in one go. The planner keeps no global state.
+--
+-- Difference to the prototype: Python uses random.Random(seed).shuffle, here a small own generator (Park-Miller,
+-- arithmetic only, no math.random, so the game's random state stays untouched) with Fisher-Yates. The order of
+-- reinsert and the move order therefore differs and Improve results can differ from the prototype. Ties that Python
+-- breaks by dict or set order are broken by ascending id.
+local P = {}
+NS.Planner = P
+
+P.RUN_SPEED = 7.0            -- yards per second on foot
+P.DETOUR = 1.2               -- straight line to real path
+P.TALK_SECS = 5.0            -- accept or turn in
+P.INTERACT_SECS = 6.0        -- open an object, use an item
+P.FLIGHT_OVERHEAD = 20.0
+P.HEARTH_CAST = 15.0
+P.HEARTH_COOLDOWN = 3600.0
+P.HEARTH_MIN_SAVING = 180.0
+P.RESPAWN_SECS = 300.0
+P.MAX_MOB_ABOVE = 2          -- objectives with creatures more than this above the character wait
+P.DUNGEON_SECS = 45 * 60.0   -- one run including finding the group
+P.DUNGEON_KILLS = 70
+P.LOG_LIMIT = 20
+P.HUB_RADIUS = 300.0         -- a task this close to an inn counts for the hearthstone choice
+P.SERVICE_RADIUS = 130.0     -- passing this close to a flight master learns the point
+
+local RUN_SPEED, DETOUR, TALK_SECS, INTERACT_SECS = P.RUN_SPEED, P.DETOUR, P.TALK_SECS, P.INTERACT_SECS
+local FLIGHT_OVERHEAD, HEARTH_CAST, HEARTH_COOLDOWN = P.FLIGHT_OVERHEAD, P.HEARTH_CAST, P.HEARTH_COOLDOWN
+local HEARTH_MIN_SAVING, RESPAWN_SECS, MAX_MOB_ABOVE = P.HEARTH_MIN_SAVING, P.RESPAWN_SECS, P.MAX_MOB_ABOVE
+local DUNGEON_SECS, DUNGEON_KILLS, LOG_LIMIT = P.DUNGEON_SECS, P.DUNGEON_KILLS, P.LOG_LIMIT
+local HUB_RADIUS, SERVICE_RADIUS = P.HUB_RADIUS, P.SERVICE_RADIUS
+
+local floor, ceil, sqrt, min, max = math.floor, math.ceil, math.sqrt, math.min, math.max
+
+local function hypot(dx, dy) return sqrt(dx * dx + dy * dy) end
+
+-- ------------------------------------------------------------------ formulas
+local function mobXp(mobLevel, level)
+    if mobLevel <= 0 then return 0.0 end
+    local base = mobLevel * 5.0 + 45.0
+    if mobLevel >= level then
+        return base * (1.0 + 0.05 * min(mobLevel - level, 4))
+    end
+    local gray = 0
+    if level > 5 then gray = level - floor(level / 10) - 5 end
+    if mobLevel <= gray then return 0.0 end
+    local zd
+    if level < 8 then zd = 5 elseif level < 10 then zd = 6 elseif level < 12 then zd = 7
+    elseif level < 16 then zd = 8 elseif level < 20 then zd = 9 else zd = 11 end
+    return max(0.0, base * (1.0 - (level - mobLevel) / zd))
+end
+P.MobXp = mobXp
+
+local QUEST_XP_FACTOR = {[6] = 0.8, [7] = 0.6, [8] = 0.4, [9] = 0.2}
+local function questXp(xp, questLevel, level)
+    local d = level - questLevel
+    if d <= 5 then return xp end
+    return xp * (QUEST_XP_FACTOR[d] or 0.1)
+end
+P.QuestXp = questXp
+
+local function fightSecs(mobLevel, level, elite)
+    local d = max(-6.0, min(5.0, mobLevel - level))
+    local t = (9.0 + 0.8 * mobLevel) * 1.17 ^ d
+    if elite then t = t * 3.5 end
+    return t * 1.3 + 3.0       -- downtime between fights, looting
+end
+P.FightSecs = fightSecs
+
+local function fmtTime(secs)
+    secs = floor(secs + 0.5)
+    local h, m = floor(secs / 3600), floor(secs % 3600 / 60)
+    if h > 0 then return string.format("%d:%02d h", h, m) end
+    if secs >= 60 then return string.format("%d min", max(1, m)) end
+    return string.format("%d s", secs)
+end
+P.FmtTime = fmtTime
+
+-- Small deterministic generator (Park-Miller, state < 2^31, products stay below 2^53).
+local function newRng(seed)
+    local state = floor(math.abs(seed or 1)) % 2147483647
+    if state == 0 then state = 1 end
+    local function nextInt()
+        state = (state * 16807) % 2147483647
+        return state
+    end
+    nextInt(); nextInt()
+    return nextInt
+end
+
+-- Fisher-Yates in place.
+local function shuffle(list, nextInt)
+    for i = #list, 2, -1 do
+        local j = nextInt() % i + 1
+        list[i], list[j] = list[j], list[i]
+    end
+end
+
+local function copyRange(list, from, to, out)
+    out = out or {}
+    for i = from, to do out[#out + 1] = list[i] end
+    return out
+end
+
+-- seq with `values` inserted after its first g elements.
+local function insertAt(seq, g, values)
+    local out = copyRange(seq, 1, g)
+    for _, v in ipairs(values) do out[#out + 1] = v end
+    return copyRange(seq, g + 1, #seq, out)
+end
+
+local function sortedKeys(set)
+    local out = {}
+    for k in pairs(set) do out[#out + 1] = k end
+    table.sort(out)
+    return out
+end
+
+local Planner = {}
+Planner.__index = Planner
+P.Planner = Planner
+
+function P.New(world, opts)
+    opts = opts or {}
+    local self = setmetatable({}, Planner)
+    self.w = world
+    self.tasks, self.sites = world.tasks, world.sites
+    self.nextInt = newRng(opts.seed or 1)
+    self.startLevel = opts.startLevel or 1
+    self.yieldFn = opts.yield
+    self.yieldEvery = opts.yieldEvery or 1
+    self.simCount = 0
+    self.services = world:Services()                        -- adds the service sites
+    local sites = self.sites
+    local nSites = #sites
+    self.sx, self.sy = {}, {}
+    for i = 1, nSites do self.sx[i], self.sy[i] = sites[i].x, sites[i].y end
+    self.flights, self.inns = {}, {}
+    for _, s in ipairs(self.services) do
+        if s.kind == "flight" then self.flights[#self.flights + 1] = s end
+        if s.kind == "inn" then self.inns[#self.inns + 1] = s end
+    end
+    local nodes = {}
+    for i, f in ipairs(self.flights) do nodes[i] = f.node end
+    local direct = world:FlightSeconds(nodes)
+    local nf = #self.flights
+    self.fdirect = {}
+    for a = 1, nf do
+        local row = {}
+        for b = 1, nf do
+            local from = direct[nodes[a]]
+            row[b] = from and from[nodes[b]] or nil
+        end
+        self.fdirect[a] = row
+    end
+    self.pow2 = {}
+    for k = 1, nf do self.pow2[k] = 2 ^ (k - 1) end
+    self._fcache = {}
+    self.s2f = {}
+    for i = 1, nSites do
+        local row = {}
+        for k = 1, nf do row[k] = self:_run(i, self.flights[k].site) end
+        self.s2f[i] = row
+    end
+    self.siteFlight = {}                                    -- list of flight points learned at a site
+    self.siteInn = {}                                       -- 0 = none
+    for i = 1, nSites do
+        local list = {}
+        for k = 1, nf do
+            if self.s2f[i][k] * RUN_SPEED / DETOUR <= SERVICE_RADIUS then list[#list + 1] = k end
+        end
+        self.siteFlight[i] = list
+        self.siteInn[i] = 0
+        for k, inn in ipairs(self.inns) do
+            if hypot(self.sx[i] - self.sx[inn.site], self.sy[i] - self.sy[inn.site]) <= HUB_RADIUS then
+                self.siteInn[i] = k
+            end
+        end
+    end
+    self.taskInn = {}
+    for i, t in ipairs(self.tasks) do
+        self.taskInn[i] = (#t.sites == 0) and 0 or self.siteInn[t.sites[1]]
+    end
+    self.keyTasks = {}
+    for _, t in ipairs(self.tasks) do
+        for key in pairs(t.yields) do
+            local list = self.keyTasks[key]
+            if not list then list = {}; self.keyTasks[key] = list end
+            list[#list + 1] = t
+        end
+    end
+    self.xpNeed = world.xpForLevel
+    self:_neighbours()
+    -- everything that has to come before or after a task, direct or through other tasks
+    self.before, self.after = {}, {}
+    for i = 1, #self.tasks do
+        self.before[i] = self:_closure(i, "preds")
+        self.after[i] = self:_closure(i, "succs")
+    end
+    return self
+end
+
+-- Calls opts.yield after every yieldEvery-th unit of work.
+function Planner:_tick()
+    if self.yieldFn then
+        self.simCount = self.simCount + 1
+        if self.simCount >= self.yieldEvery then
+            self.simCount = 0
+            self.yieldFn()
+        end
+    end
+end
+
+function Planner:_closure(tid, attr)
+    local seen, stack = {}, {tid}
+    while #stack > 0 do
+        local cur = table.remove(stack)
+        for _, other in ipairs(self.tasks[cur][attr]) do
+            if not seen[other] then
+                seen[other] = true
+                stack[#stack + 1] = other
+            end
+        end
+    end
+    return seen
+end
+
+-- ------------------------------------------------------------------ geometry
+function Planner:_run(a, b)
+    local dx, dy = self.sx[a] - self.sx[b], self.sy[a] - self.sy[b]
+    return sqrt(dx * dx + dy * dy) * DETOUR / RUN_SPEED
+end
+
+-- Cached per set of known flight points: {m = shortest times, n = how many points}.
+function Planner:_flightInfo(mask)
+    local info = self._fcache[mask]
+    if not info then
+        local n = #self.flights
+        local known = {}
+        local count = 0
+        for k = 1, n do
+            if floor(mask / self.pow2[k]) % 2 == 1 then known[#known + 1] = k; count = count + 1 end
+        end
+        local m = {}
+        for a = 1, n do m[a] = {} end
+        for _, a in ipairs(known) do
+            for _, b in ipairs(known) do
+                m[a][b] = (a == b) and 0.0 or self.fdirect[a][b]
+            end
+        end
+        for _, k in ipairs(known) do
+            for _, a in ipairs(known) do
+                local mak = m[a][k]
+                if mak ~= nil then
+                    for _, b in ipairs(known) do
+                        local mkb = m[k][b]
+                        if mkb ~= nil and (m[a][b] == nil or mak + mkb < m[a][b]) then
+                            m[a][b] = mak + mkb
+                        end
+                    end
+                end
+            end
+        end
+        info = {m = m, count = count, known = known}
+        self._fcache[mask] = info
+    end
+    return info
+end
+
+-- Seconds and flight pair ({i, j} or nil) from site a to site b with the known flight points.
+function Planner:Travel(a, b, mask)
+    local run = self:_run(a, b)
+    if run < 150.0 or mask == 0 then return run, nil end
+    local info = self:_flightInfo(mask)
+    if info.count <= 1 then return run, nil end
+    local best, how = run, nil
+    local m = info.m
+    local sa, sb = self.s2f[a], self.s2f[b]
+    for _, i in ipairs(info.known) do
+        local sai = sa[i]
+        if sai < best then
+            local row = m[i]
+            for _, j in ipairs(info.known) do
+                local rj = row[j]
+                if i ~= j and rj ~= nil then
+                    local c = sai + rj + sb[j] + FLIGHT_OVERHEAD
+                    if c < best then best, how = c, {i, j} end
+                end
+            end
+        end
+    end
+    return best, how
+end
+
+-- For every task the k tasks nearest in space (other quests' tasks included).
+function Planner:_neighbours(k)
+    k = k or 6
+    local tasks = self.tasks
+    local n = #tasks
+    self.near = {}
+    local pts = {}
+    for a = 1, n do
+        local list = {}
+        for _, s in ipairs(tasks[a].sites) do list[#list + 1] = {self.sx[s], self.sy[s]} end
+        pts[a] = list
+    end
+    for a = 1, n do
+        self.near[a] = {}
+        local pa = pts[a]
+        if #pa > 0 then
+            local ds = {}
+            for b = 1, n do
+                local pb = pts[b]
+                if a ~= b and #pb > 0 then
+                    local d
+                    for _, p in ipairs(pa) do
+                        for _, q in ipairs(pb) do
+                            local v = hypot(p[1] - q[1], p[2] - q[2])
+                            if d == nil or v < d then d = v end
+                        end
+                    end
+                    ds[#ds + 1] = {d, b}
+                end
+            end
+            table.sort(ds, function(x, y)
+                if x[1] ~= y[1] then return x[1] < y[1] end
+                return x[2] < y[2]
+            end)
+            for i = 1, min(k, #ds) do self.near[a][i] = ds[i][2] end
+        end
+        if self.yieldFn then self.yieldFn() end
+    end
+end
+
+-- ------------------------------------------------------------------ character model
+-- Seconds and XP to reach `target` by killing creatures of the own level.
+function Planner:GrindSecs(level, xp, target)
+    local secs, gained = 0.0, 0.0
+    local xpNeed = self.xpNeed
+    while level < target do
+        local need = (xpNeed[level] or 1e9) - xp
+        local rate = mobXp(level, level) / (fightSecs(level, level) + 8.0)
+        secs = secs + need / rate
+        gained = gained + need
+        level, xp = level + 1, 0.0
+    end
+    return secs, gained
+end
+
+-- Seconds, kill XP and interactions to get `rem` units of the task at this site.
+function Planner:Onsite(task, site, level, rem)
+    if task.unit == "explore" then return TALK_SECS, 0.0, 0.0 end
+    local n = max(1, site.n)
+    local got = 0.0
+    local vendor = false
+    local yields = task.yields
+    for _, c in ipairs(site.comp) do
+        local y = yields[c.key] or 0.0
+        if y ~= 0 and string.sub(c.key, 1, 1) == "v" then vendor = true end
+        got = got + c.count * y
+    end
+    if vendor then return 20.0, 0.0, 0.0 end
+    local y = got > 0 and got / n or 0.3
+    local count = rem / y
+    local move = max(12.0, min(60.0, 1.7 * site.spread / sqrt(n))) / RUN_SPEED
+    local per, xp
+    if site.level > 0 and task.unit ~= "use" then
+        per = fightSecs(site.level, level, site.elite) + move
+        xp = count * mobXp(site.level, level) * (site.elite and 2.0 or 1.0)
+    else
+        per, xp = INTERACT_SECS + move, 0.0
+    end
+    local secs = count * per
+    if count > n then
+        secs = secs + (count - n) * max(0.0, RESPAWN_SECS / n - per)
+    end
+    return secs, xp, count
+end
+
+function Planner:NeedLevel(task, site)
+    local lvl
+    if task.kind == "A" then lvl = task.quest.req else lvl = 1 end
+    if site ~= nil and site.level > 0 and (task.unit == "kill" or task.unit == "item") then
+        if site.dungeon ~= 0 then
+            lvl = max(lvl, floor(site.level) - 3)
+        else
+            lvl = max(lvl, ceil(site.level) - MAX_MOB_ABOVE - (site.elite and -1 or 0))
+        end
+    end
+    return lvl
+end
+
+-- ------------------------------------------------------------------ simulation
+-- Walks the route. Returns seconds, level as float, total XP, grind seconds.
+-- trace: array that receives one table per event (for the report). chosen: table that receives task id -> site used.
+function Planner:Simulate(seq, limit, trace, chosen)
+    local tasks, sites = self.tasks, self.sites
+    local xpNeed = self.xpNeed
+    local pos = self.w.startSite
+    local t = 0.0
+    local level, xp, totalXp, grind = self.startLevel, 0.0, 0.0, 0.0
+    local accepted, done = {}, {}
+    local remaining = {}
+    local mask = 0
+    local bind, hsReady = 0, 0.0
+    local lastDungeon, lastDungeonStep = 0, -9
+    local openQuests = 0
+    local n = #seq
+    local ninn = #self.inns
+    local future = nil
+    if ninn > 0 then
+        future = {}
+        for j = 1, ninn do
+            local row = {}
+            row[n + 1] = 0
+            future[j] = row
+        end
+        local taskInn = self.taskInn
+        for i = n, 1, -1 do
+            local k = taskInn[seq[i]]
+            for j = 1, ninn do
+                future[j][i] = future[j][i + 1] + (j == k and 1 or 0)
+            end
+        end
+    end
+    local result
+
+    for i = 1, n do
+        local task = tasks[seq[i]]
+        local quest = task.quest
+        local kind = task.kind
+        local rem = 0.0
+        local skip = false
+        if kind == "O" or task.unit == "item" then
+            rem = remaining[task.id]
+            if rem == nil then rem = task.need end
+            if kind == "O" and rem <= 0.01 then
+                if trace then trace[#trace + 1] = {e = "done_on_the_way", task = task, t = t, level = level} end
+                if chosen then chosen[task.id] = pos end
+                skip = true
+            end
+        end
+        if not skip then
+            local siteIdx = 0
+            local site = nil
+            if #task.sites > 0 then
+                local nxt = nil
+                if i + 1 <= n then nxt = tasks[seq[i + 1]].sites end
+                local bc, bs, btr, bhow
+                for _, s in ipairs(task.sites) do
+                    local tr, how = self:Travel(pos, s, mask)
+                    local c = tr
+                    if rem > 0 then c = c + (self:Onsite(task, sites[s], level, rem)) end
+                    if nxt and #nxt > 0 then
+                        local m
+                        for _, s2 in ipairs(nxt) do
+                            local r = self:_run(s, s2)
+                            if m == nil or r < m then m = r end
+                        end
+                        c = c + 0.6 * m
+                    end
+                    if bc == nil or c < bc then bc, bs, btr, bhow = c, s, tr, how end
+                end
+                siteIdx = bs
+                local tr, how = btr, bhow
+                site = sites[siteIdx]
+                -- hearthstone
+                if bind > 0 and t >= hsReady then
+                    local alt = HEARTH_CAST + self:_run(self.inns[bind].site, siteIdx)
+                    if alt < tr - HEARTH_MIN_SAVING then
+                        if trace then trace[#trace + 1] = {e = "hearth", t = t, to = self.inns[bind], saved = tr - alt} end
+                        tr, how = alt, nil
+                        hsReady = t + HEARTH_COOLDOWN
+                        pos = self.inns[bind].site
+                    end
+                end
+                if trace and tr > 1.0 then
+                    trace[#trace + 1] = {e = "travel", t = t, secs = tr, from = pos, to = siteIdx,
+                        flight = how and {self.flights[how[1]], self.flights[how[2]]} or nil}
+                end
+                t = t + tr
+                pos = siteIdx
+                local fl = self.siteFlight[siteIdx]
+                for _, k in ipairs(fl) do
+                    if floor(mask / self.pow2[k]) % 2 == 0 then
+                        mask = mask + self.pow2[k]
+                        if trace then trace[#trace + 1] = {e = "flightpoint", t = t, who = self.flights[k]} end
+                    end
+                end
+                local k = self.siteInn[siteIdx]
+                if k > 0 and k ~= bind and kind ~= "O" then
+                    local here = future[k][i]
+                    local there = bind > 0 and future[bind][i] or 0
+                    if here >= 4 and here > there then
+                        bind = k
+                        t = t + 20.0
+                        if trace then trace[#trace + 1] = {e = "bind", t = t, who = self.inns[k]} end
+                    end
+                end
+            end
+
+            -- level gate (soft): grind up to what the step needs
+            local need = self:NeedLevel(task, site)
+            if level < need then
+                local secs, gained = self:GrindSecs(level, xp, need)
+                if trace then trace[#trace + 1] = {e = "grind", t = t, secs = secs, to = need, task = task} end
+                t = t + secs
+                grind = grind + secs
+                totalXp = totalXp + gained
+                level, xp = need, 0.0
+            end
+
+            local gained = 0.0
+            if site ~= nil and site.dungeon ~= 0 and (kind == "O" or rem > 0) then
+                if not (lastDungeon == site.dungeon and lastDungeonStep == i - 1) then
+                    t = t + DUNGEON_SECS
+                    gained = gained + DUNGEON_KILLS * mobXp(site.level ~= 0 and site.level or level, level) * 2.0 * 0.28
+                    if trace then trace[#trace + 1] = {e = "dungeon", t = t, site = site} end
+                end
+                lastDungeon, lastDungeonStep = site.dungeon, i
+                remaining[task.id] = 0.0
+                rem = 0.0
+            end
+
+            if kind == "A" then
+                if rem > 0 then                                 -- quest starts from a dropped item
+                    local secs, kxp = self:Onsite(task, site, level, rem)
+                    t = t + secs
+                    gained = gained + kxp
+                end
+                t = t + TALK_SECS
+                accepted[quest.id] = true
+                openQuests = openQuests + 1
+                if openQuests > LOG_LIMIT then t = t + 900.0 end
+                if trace then trace[#trace + 1] = {e = "accept", t = t, task = task, site = site, level = level} end
+            elseif kind == "O" then
+                if rem > 0 then
+                    local secs, kxp, count = self:Onsite(task, site, level, rem)
+                    t = t + secs
+                    gained = gained + kxp
+                    remaining[task.id] = 0.0
+                    if count > 0 then
+                        local nn = max(1, site.n)
+                        for _, c in ipairs(site.comp) do
+                            local list = self.keyTasks[c.key]
+                            if list then
+                                for _, other in ipairs(list) do
+                                    if other ~= task and other.kind == "O" then
+                                        local oq = other.quest.id
+                                        if accepted[oq] and not done[oq] then
+                                            local left = remaining[other.id]
+                                            if left == nil then left = other.need end
+                                            if left > 0 then
+                                                remaining[other.id] = left - count * c.count / nn * other.yields[c.key]
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    if trace then
+                        trace[#trace + 1] = {e = "objective", t = t, task = task, site = site, secs = secs,
+                            count = count, level = level}
+                    end
+                elseif trace then
+                    trace[#trace + 1] = {e = "objective", t = t, task = task, site = site, secs = 0.0,
+                        count = 0.0, level = level}
+                end
+            else
+                t = t + TALK_SECS
+                local q = questXp(quest.xp, quest.level, level)
+                gained = gained + q
+                done[quest.id] = true
+                openQuests = openQuests - 1
+                if trace then trace[#trace + 1] = {e = "turnin", t = t, task = task, site = site, xp = q, level = level} end
+            end
+
+            if chosen then chosen[task.id] = pos end
+            if gained ~= 0 then
+                totalXp = totalXp + gained
+                xp = xp + gained
+                while xp >= (xpNeed[level] or 1e12) do
+                    xp = xp - xpNeed[level]
+                    level = level + 1
+                    if trace then trace[#trace + 1] = {e = "level", t = t, level = level} end
+                end
+            end
+            if limit ~= nil and t > limit then
+                result = {t + 1e6, level, totalXp, grind}
+                break
+            end
+        end
+    end
+    self:_tick()
+    if result then return result[1], result[2], result[3], result[4] end
+    return t, level + xp / (xpNeed[level] or 1e12), totalXp, grind
+end
+
+function Planner:Cost(seq, limit)
+    return (self:Simulate(seq, limit))
+end
+
+-- ------------------------------------------------------------------ construction
+-- Quests in the order of the data (required level, level, id), prerequisites first.
+function Planner:_order()
+    local quests = {}
+    for _, q in pairs(self.w.quests) do quests[#quests + 1] = q end
+    table.sort(quests, function(a, b)
+        if a.req ~= b.req then return a.req < b.req end
+        if a.level ~= b.level then return a.level < b.level end
+        return a.id < b.id
+    end)
+    local placed, out = {}, {}
+    while #quests > 0 do
+        local rest = {}
+        for _, q in ipairs(quests) do
+            local ok = true
+            for _, t in ipairs(q.tasks) do
+                for _, p in ipairs(t.preds) do
+                    local pid = self.tasks[p].quest.id
+                    if pid ~= q.id and not placed[pid] then ok = false end
+                end
+            end
+            if ok then
+                out[#out + 1] = q
+                placed[q.id] = true
+            else
+                rest[#rest + 1] = q
+            end
+        end
+        if #rest == #quests then                              -- cycle in the data: keep going anyway
+            for _, q in ipairs(rest) do out[#out + 1] = q end
+            break
+        end
+        quests = rest
+    end
+    return out
+end
+
+-- Range of insertion points (number of elements before the task) that keep the order rules.
+function Planner:_window(seq, posmap, tid)
+    local lo = 0
+    for p in pairs(self.before[tid]) do
+        local pp = posmap[p]
+        if pp and pp > lo then lo = pp end
+    end
+    local hi = #seq
+    for s in pairs(self.after[tid]) do
+        local ps = posmap[s]
+        if ps and ps - 1 < hi then hi = ps - 1 end
+    end
+    return lo, hi
+end
+
+local function positions(seq)
+    local pm = {}
+    for i, tid in ipairs(seq) do pm[tid] = i end
+    return pm
+end
+
+function Planner:Valid(seq)
+    local posmap = {}
+    for i, tid in ipairs(seq) do
+        if posmap[tid] then return false end
+        posmap[tid] = i
+    end
+    for _, tid in ipairs(seq) do
+        for _, p in ipairs(self.tasks[tid].preds) do
+            if posmap[p] and posmap[p] >= posmap[tid] then return false end
+        end
+    end
+    return true
+end
+
+-- Insert the tasks one after the other, each at the place the simulation likes best.
+function Planner:_insertChain(seq, chain)
+    for _, task in ipairs(chain) do
+        local chosen = {}
+        self:Simulate(seq, nil, nil, chosen)
+        local posmap = positions(seq)
+        local lo, hi = self:_window(seq, posmap, task.id)
+        local cands = {}
+        local startSite = self.w.startSite
+        for g = lo, hi do
+            if #task.sites == 0 then
+                cands[#cands + 1] = {0.0, g}
+            else
+                local a = startSite
+                if g > 0 then a = chosen[seq[g]] or startSite end
+                local b = nil
+                if g < #seq then b = chosen[seq[g + 1]] end
+                local best = nil
+                for _, s in ipairs(task.sites) do
+                    local d = self:_run(a, s)
+                    if b ~= nil then d = d + self:_run(s, b) - self:_run(a, b) end
+                    if best == nil or d < best then best = d end
+                end
+                cands[#cands + 1] = {best, g}
+            end
+        end
+        table.sort(cands, function(x, y)
+            if x[1] ~= y[1] then return x[1] < y[1] end
+            return x[2] < y[2]
+        end)
+        local gaps, seen = {}, {}
+        for i = 1, min(6, #cands) do
+            gaps[#gaps + 1] = cands[i][2]
+            seen[cands[i][2]] = true
+        end
+        local span = hi - lo
+        for k = 0, 8 do                                       -- and a few spread over the whole window
+            local g = lo + floor(span * k / 8)
+            if not seen[g] then
+                gaps[#gaps + 1] = g
+                seen[g] = true
+            end
+        end
+        table.sort(gaps)
+        local bestCost, bestG
+        for _, g in ipairs(gaps) do
+            local c = self:Cost(insertAt(seq, g, {task.id}), bestCost)
+            if bestCost == nil or c < bestCost - 0.5 then bestCost, bestG = c, g end
+        end
+        seq = insertAt(seq, bestG, {task.id})
+    end
+    return seq
+end
+
+function Planner:Build(log)
+    local seq = {}
+    for _, q in ipairs(self:_order()) do
+        local objs = {}
+        for i, o in ipairs(q.objs) do objs[i] = o end
+        -- objectives nearest first, starting from where the quest is accepted
+        local chain, cur = {q.accept}, q.accept
+        while #objs > 0 do
+            local bi, bd
+            for i, o in ipairs(objs) do
+                local d = 0.0
+                if #cur.sites > 0 and #o.sites > 0 then
+                    d = nil
+                    for _, a in ipairs(cur.sites) do
+                        for _, b in ipairs(o.sites) do
+                            local r = self:_run(a, b)
+                            if d == nil or r < d then d = r end
+                        end
+                    end
+                end
+                if bd == nil or d < bd then bi, bd = i, d end
+            end
+            local nxt = table.remove(objs, bi)
+            chain[#chain + 1] = nxt
+            cur = nxt
+        end
+        chain[#chain + 1] = q.turnin
+        seq = self:_insertChain(seq, chain)
+        if log then log(string.format("  eingefügt: %s (%d Schritte)", q.name, #seq)) end
+    end
+    return seq
+end
+
+-- Take every quest out once and put it back where it fits best now.
+function Planner:Reinsert(seq, best)
+    local set = {}
+    for _, tid in ipairs(seq) do set[self.tasks[tid].quest.id] = true end
+    local quests = sortedKeys(set)
+    shuffle(quests, self.nextInt)
+    for _, qid in ipairs(quests) do
+        local chain, rest = {}, {}
+        for _, tid in ipairs(seq) do
+            if self.tasks[tid].quest.id == qid then chain[#chain + 1] = self.tasks[tid] else rest[#rest + 1] = tid end
+        end
+        local trial = self:_insertChain(rest, chain)
+        local c = self:Cost(trial)
+        if c < best - 1.0 then best, seq = c, trial end
+    end
+    return seq, best
+end
+
+-- ------------------------------------------------------------------ improvement
+-- Insertion points next to the neighbours of the given tasks, ascending.
+local function targetsFor(near, pm, tids)
+    local set = {}
+    for _, tid in ipairs(tids) do
+        for _, nb in ipairs(near[tid]) do
+            local p = pm[nb]
+            if p then
+                set[p - 1] = true
+                set[p] = true
+            end
+        end
+    end
+    return sortedKeys(set)
+end
+
+function Planner:Improve(seq, passes, log)
+    passes = passes or 6
+    local best = self:Cost(seq)
+    for p = 1, passes do
+        local start = best
+        seq, best = self:Reinsert(seq, best)
+        local order = copyRange(seq, 1, #seq)
+        shuffle(order, self.nextInt)
+        for _, tid in ipairs(order) do                         -- move one task
+            local posmap = positions(seq)
+            local i0 = posmap[tid] - 1
+            local rest = copyRange(seq, 1, i0)
+            copyRange(seq, i0 + 2, #seq, rest)
+            local pm = positions(rest)
+            local lo, hi = self:_window(rest, pm, tid)
+            for _, g in ipairs(targetsFor(self.near, pm, {tid})) do
+                if g >= lo and g <= hi and g ~= i0 then
+                    local trial = insertAt(rest, g, {tid})
+                    local c = self:Cost(trial, best)
+                    if c < best - 1.0 then
+                        best, seq = c, trial
+                        break
+                    end
+                end
+            end
+        end
+        for length = 2, 4 do                                   -- move a run of tasks
+            local i0 = 0
+            while i0 + length <= #seq do
+                local seg = copyRange(seq, i0 + 1, i0 + length)
+                local rest = copyRange(seq, 1, i0)
+                copyRange(seq, i0 + length + 1, #seq, rest)
+                local pm = positions(rest)
+                local lo, hi = 0, #rest
+                for _, tid in ipairs(seg) do
+                    local a, b = self:_window(rest, pm, tid)
+                    lo, hi = max(lo, a), min(hi, b)
+                end
+                for _, g in ipairs(targetsFor(self.near, pm, {seg[1], seg[#seg]})) do
+                    if g >= lo and g <= hi and g ~= i0 then
+                        local trial = insertAt(rest, g, seg)
+                        local c = self:Cost(trial, best)
+                        if c < best - 1.0 then
+                            best, seq = c, trial
+                            break
+                        end
+                    end
+                end
+                i0 = i0 + 1
+            end
+        end
+        if log then log(string.format("  Durchgang %d: %s", p, fmtTime(best))) end
+        if start - best < 5.0 then break end
+    end
+    return seq
+end
+
+-- ------------------------------------------------------------------ selection
+-- Set of the quest and every quest of the plan that needs it.
+function Planner:Dependents(qid)
+    local out, stack = {[qid] = true}, {qid}
+    while #stack > 0 do
+        local cur = self.w.quests[table.remove(stack)]
+        for _, list in ipairs({cur.turnin.succs, cur.accept.succs}) do
+            for _, s in ipairs(list) do
+                local other = self.tasks[s].quest.id
+                if not out[other] then
+                    out[other] = true
+                    stack[#stack + 1] = other
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- Mode "schnell": drop quests (with everything that depends on them) that are slower than grinding.
+-- Returns the route and a list of {quest id, ratio, seconds saved}.
+function Planner:Prune(seq, factor, log)
+    factor = factor or 1.0
+    local dropped = {}
+    while true do
+        local t0, _, xp0 = self:Simulate(seq)
+        local turnLevel = {}
+        local trace = {}
+        self:Simulate(seq, nil, trace)
+        for _, ev in ipairs(trace) do
+            if ev.e == "turnin" then turnLevel[ev.task.quest.id] = ev.level end
+        end
+        local set = {}
+        for _, tid in ipairs(seq) do set[self.tasks[tid].quest.id] = true end
+        local worst = nil
+        for _, qid in ipairs(sortedKeys(set)) do
+            local group = self:Dependents(qid)
+            local trial = {}
+            for _, tid in ipairs(seq) do
+                if not group[self.tasks[tid].quest.id] then trial[#trial + 1] = tid end
+            end
+            local t1, _, xp1 = self:Simulate(trial)
+            local dt, dxp = t0 - t1, xp0 - xp1
+            if dt > 30.0 then
+                local lvl = turnLevel[qid] or self.startLevel
+                local rate = mobXp(lvl, lvl) / (fightSecs(lvl, lvl) + 8.0)
+                local ratio = (dxp / dt) / rate
+                if ratio < factor and (worst == nil or ratio < worst[1]) then
+                    worst = {ratio, qid, group, dt}
+                end
+            end
+        end
+        if not worst then break end
+        local kept = {}
+        for _, tid in ipairs(seq) do
+            if not worst[3][self.tasks[tid].quest.id] then kept[#kept + 1] = tid end
+        end
+        seq = kept
+        local ids = sortedKeys(worst[3])
+        for _, qid in ipairs(ids) do dropped[#dropped + 1] = {qid, worst[1], worst[4]} end
+        if log then
+            local names = {}
+            for i, qid in ipairs(ids) do names[i] = self.w.quests[qid].name end
+            log(string.format("  gestrichen: %s (%s, spart %s)", table.concat(names, ", "),
+                worst[1] > 0 and string.format("%.0f %% der Grind-Rate", worst[1] * 100) or "bringt unterm Strich nichts",
+                fmtTime(worst[4])))
+        end
+    end
+    return seq, dropped
+end

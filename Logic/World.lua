@@ -381,54 +381,59 @@ function World:_build()
             self.skipped[qid] = reason
         end
     end
-    local changed = true
-    while changed do
-        changed = false
+    -- A quest struck by `excl` can be a prerequisite or main quest of another one: check again until nothing changes.
+    repeat
+        local changed = true
+        while changed do
+            changed = false
+            for _, qid in ipairs(wanted) do
+                local quest = built[qid]
+                if quest then
+                    local bad
+                    if truthy(quest.pre_group) and (function()
+                        for _, p in ipairs(quest.pre_group) do
+                            if not built[p] then return true end
+                        end
+                        return false
+                    end)() then
+                        bad = "Vorquest fehlt im Plan"
+                    elseif truthy(quest.pre_single) and (function()
+                        for _, p in ipairs(quest.pre_single) do
+                            if built[p] then return false end
+                        end
+                        return true
+                    end)() then
+                        bad = "Vorquest fehlt im Plan"
+                    elseif truthy(quest.parent) and not built[quest.parent] then
+                        bad = "Hauptquest fehlt im Plan"
+                    end
+                    if bad then
+                        local first
+                        if truthy(quest.pre_group) then first = quest.pre_group[1]
+                        elseif truthy(quest.pre_single) then first = quest.pre_single[1]
+                        else first = quest.parent end
+                        local why = self.skipped[first]
+                        self.skipped[qid] = bad .. (why and (" (" .. why .. ")") or "")
+                        built[qid] = nil
+                        changed = true
+                    end
+                end
+            end
+        end
+        local struck = false
         for _, qid in ipairs(wanted) do
             local quest = built[qid]
             if quest then
-                local bad
-                if truthy(quest.pre_group) and (function()
-                    for _, p in ipairs(quest.pre_group) do
-                        if not built[p] then return true end
+                for _, other in ipairs(quest.excl or {}) do
+                    if built[other] and other > qid then
+                        self.skipped[other] = "schließt sich mit " .. qid .. " aus"
+                        built[other] = nil
+                        struck = true
                     end
-                    return false
-                end)() then
-                    bad = "Vorquest fehlt im Plan"
-                elseif truthy(quest.pre_single) and (function()
-                    for _, p in ipairs(quest.pre_single) do
-                        if built[p] then return false end
-                    end
-                    return true
-                end)() then
-                    bad = "Vorquest fehlt im Plan"
-                elseif truthy(quest.parent) and not built[quest.parent] then
-                    bad = "Hauptquest fehlt im Plan"
-                end
-                if bad then
-                    local first
-                    if truthy(quest.pre_group) then first = quest.pre_group[1]
-                    elseif truthy(quest.pre_single) then first = quest.pre_single[1]
-                    else first = quest.parent end
-                    local why = self.skipped[first]
-                    self.skipped[qid] = bad .. (why and (" (" .. why .. ")") or "")
-                    built[qid] = nil
-                    changed = true
                 end
             end
         end
-    end
-    for _, qid in ipairs(wanted) do
-        local quest = built[qid]
-        if quest then
-            for _, other in ipairs(quest.excl or {}) do
-                if built[other] and other > qid then
-                    self.skipped[other] = "schließt sich mit " .. qid .. " aus"
-                    built[other] = nil
-                end
-            end
-        end
-    end
+    until not struck
     self.quests = built
     for _, qid in ipairs(wanted) do
         local quest = built[qid]

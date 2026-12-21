@@ -86,12 +86,41 @@ local function contains(list, value)
     return false
 end
 
+-- The block chain of a race start and a goal (Data/Blocks.lua: one chain per start, a start may point to another one
+-- with same = "<start>"). The own start's chain; without a start (Skyborne) or without a chain the first chain of
+-- the faction. Returns the chain (list of blocks) and the name that prefixes its section keys, or nil.
+function R.FindChain(faction, race, goal)
+    local set = NS.Blocks and NS.Blocks[faction]
+    local starts = set and set.starts
+    if not starts then return nil end
+    local function resolve(name)
+        local entry = starts[name]
+        for _ = 1, 3 do
+            if entry and entry.same then entry = starts[entry.same] else break end
+        end
+        local chain = entry and entry.goals and (entry.goals[goal] or entry.goals.schnell)
+        return chain
+    end
+    local _, own = R.FindStart(faction, race)
+    local chain = own and resolve(own)
+    if chain then return chain, own end
+    local names = {}
+    for name in pairs(starts) do names[#names + 1] = name end
+    table.sort(names)
+    for _, name in ipairs(names) do
+        chain = resolve(name)
+        if chain then return chain, name end
+    end
+    return nil
+end
+
 -- The part of the path for the character: the start path of the race while the level is below its end and quests of
 -- it are open, else a zone block (Data/Blocks.lua) of the goal whose levels fit, the one with the character's zone
 -- first. nil when nothing fits (no blocks, or above all of them).
 -- input: faction, race, goal, state = {level, mapID, completed}, current = key of the section shown now (kept while
 -- it still fits, so walking into another zone does not swap the block)
--- Returns {key, kind = "start" | "block", zones, lo, hi, from, to, steps, fastSteps}.
+-- Returns {key, kind = "start" | "block", zones, lo, hi, from, to, steps, fastSteps, open}. A block key is
+-- "<start>:<goal><n>", the key of one zone of it "<start>:<goal><n>@<zone>".
 function R.FindSection(input)
     local st = input.state or {}
     local level, completed = st.level or 1, st.completed or {}
@@ -105,28 +134,29 @@ function R.FindSection(input)
                 to = path.level, steps = path.steps, fastSteps = fast and fast.steps or nil}
         end
     end
-    local set = NS.Blocks and NS.Blocks[input.faction]
-    local chain = set and set.goals and (set.goals[goal] or set.goals.schnell)
+    local chain, name = R.FindChain(input.faction, input.race, goal)
     if not chain then return nil end
+    local prefix = name .. ":" .. goal
     local zone = dataZone(NS.Data and NS.Data[input.faction], st.mapID)
     local best, bestScore
     -- the player's own choice (step window header) holds while the block fits the level and has open quests:
-    -- "<goal><block>" for the whole block, "<goal><block>@<zone>" for one zone of it
+    -- "<start>:<goal><block>" for the whole block, "<start>:<goal><block>@<zone>" for one zone of it (a key of the
+    -- former format, without the start, matches nothing and is dropped by the caller)
     local pinnedKey = type(input.pinned) == "string" and input.pinned or ""
-    local pinned, onlyZone = pinnedKey:match("^" .. goal .. "(%d+)@?(%d*)$")
+    local pinned, onlyZone = pinnedKey:match("^" .. prefix .. "(%d+)@?(%d*)$")
     pinned, onlyZone = tonumber(pinned), tonumber(onlyZone)
     local pb = pinned and chain[pinned]
     if pb and onlyZone and not contains(pb.zones, onlyZone) then pb = nil end
     if pb and pb.from <= level + 3 and pb.to > level - 3 and hasOpen(pb.steps, completed) then
-        if onlyZone then                            -- one zone: the world drops the quests of the other zones
+        if onlyZone then                            -- one zone: the world drops the quests of the other zones (closed)
             return {key = pinnedKey, kind = "block", zones = {onlyZone}, lo = pb.lo, hi = pb.hi, from = pb.from,
-                to = pb.to, steps = pb.steps, fastSteps = goal == "schnell" and pb.steps or nil}
+                to = pb.to, steps = pb.steps, fastSteps = goal == "schnell" and pb.steps or nil, open = false}
         end
         best = pinned
     end
     for i, b in ipairs(best and {} or chain) do
         if b.from <= level + 1 and b.to > level - 3 and hasOpen(b.steps, completed) then
-            if input.current == goal .. i then best = i; break end
+            if input.current == prefix .. i then best = i; break end
             local score = (contains(b.zones, zone) and 0 or 10) + ((level >= b.from and level < b.to) and 0 or 5) + i / 100
             if not bestScore or score < bestScore then best, bestScore = i, score end
         end
@@ -138,8 +168,8 @@ function R.FindSection(input)
     end
     if not best then return nil end
     local b = chain[best]
-    return {key = goal .. best, kind = "block", zones = b.zones, lo = b.lo, hi = b.hi, from = b.from, to = b.to,
-        steps = b.steps, fastSteps = goal == "schnell" and b.steps or nil}
+    return {key = prefix .. best, kind = "block", zones = b.zones, lo = b.lo, hi = b.hi, from = b.from, to = b.to,
+        steps = b.steps, fastSteps = goal == "schnell" and b.steps or nil, open = b.open and true or false}
 end
 
 -- Zone blocks the player may choose now (the same goal, levels within reach, quests open), in chain order:
@@ -151,11 +181,10 @@ function R.SectionChoices(input)
     local list = {}
     local current = R.FindSection(input)
     if not current or current.kind ~= "block" then return list end
-    local set = NS.Blocks and NS.Blocks[input.faction]
-    local chain = set and set.goals and (set.goals[goal] or set.goals.schnell) or {}
-    for i, b in ipairs(chain) do
+    local chain, name = R.FindChain(input.faction, input.race, goal)
+    for i, b in ipairs(chain or {}) do
         if b.from <= level + 3 and b.to > level - 3 and hasOpen(b.steps, completed) then
-            list[#list + 1] = {key = goal .. i, zones = b.zones, from = b.from, to = b.to}
+            list[#list + 1] = {key = name .. ":" .. goal .. i, zones = b.zones, from = b.from, to = b.to}
         end
     end
     return list
@@ -191,6 +220,7 @@ function Route:_world()
     if input.classQuests == false then class = 0 end
     self.world = NS.World.New(data, {race = input.race, class = class, zones = zones,
         maxQuestLevel = section.hi or R.MAX_QUEST_LEVEL, minQuestLevel = section.lo or 0, dungeons = input.dungeons, elite = input.elite,
+        openContinent = section.open,
         completed = self.state.completed or {}, active = active})
     self.planner = NS.Planner.New(self.world, {live = true, yield = input.yield, yieldEvery = input.yieldEvery})
 end

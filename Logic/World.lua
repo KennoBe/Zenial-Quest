@@ -15,6 +15,9 @@ local _, NS = ...
 --   completed  quests the character has turned in: never part of the world, but they count as done prerequisites
 --              (and strike the quests that exclude them);
 --   active     quests in the log: the game has offered them, so prerequisite and exclusion checks never strike them.
+-- openContinent (optional, default off): a quest still has to START inside the zones, but its objectives and its turn-in
+-- may lie in any other zone of the same continent (the capitals included); without it they strike the quest
+-- ("outside"). The flight points and inns of the zones the quests touch join the services, so the planner can fly there.
 -- Every struck quest has a reason: world.skipped[qid] is the German text of the prototype (reports, tests),
 -- world.skipCode[qid] = {code, other quest id or level} for the interface: "level", "dungeon", "elite", "prereq",
 -- "parent", "excl", "outside", "objective".
@@ -130,6 +133,7 @@ function W.New(data, opts)
     self.classBit = type(class) == "number" and class or W.CLASSES[class]
     assert(self.raceBit and self.classBit, "World.New: unknown race or class")
     self.zones = setOf(opts.zones or {14, 1637, 17})
+    self.open = opts.openContinent and true or false
     self.sortOnly = opts.sortOnly and setOf(opts.sortOnly) or nil
     self.maxQuestLevel = opts.maxQuestLevel or 20
     self.minQuestLevel = opts.minQuestLevel or 0      -- lower quests are left out silently, unless one is a prerequisite
@@ -155,6 +159,15 @@ end
 -- ------------------------------------------------------------------ loading
 function World:_load()
     self.areaName = {}
+    self.reachCache = {}
+    self.touched = {}
+    if self.open then
+        self.continents = {}
+        for z in pairs(self.zones) do
+            local rec = self.data.zones[z]
+            if rec and rec.c ~= nil then self.continents[rec.c] = true end
+        end
+    end
     for zid, z in pairs(self.data.zones) do
         self.areaName[zid] = or2(or2(z.de, z.n), tostring(zid))
     end
@@ -239,11 +252,17 @@ function World:MapZone(mapID)
         local rec = self.data.zones[z]
         if rec and rec.m == mapID then return z end
     end
+    if self.open then                                  -- another zone of the continent
+        for zid, rec in pairs(self.data.zones) do
+            if rec.m == mapID and self:_reaches(zid) then return zid end
+        end
+    end
     return nil
 end
 
 -- World yards of a point in percent (0..100) of a zone of this world, by the fit of _fitBounds; nil outside.
 function World:WorldPos(zone, zx, zy)
+    if self.bounds[zone] == nil then self:_fitZone(zone) end
     local b = self.bounds[zone]
     if not b then return nil end
     local wx = b[3] + (b[1] - b[3]) / 100 * zy
@@ -282,6 +301,24 @@ end
 
 function World:_inside(pidx)
     return self.zones[self.places[pidx][PL_Z]] == true
+end
+
+-- A zone is within reach: inside, or with openContinent on the continent of the zones.
+function World:_reaches(zone)
+    if self.zones[zone] then return true end
+    if not self.open then return false end
+    local r = self.reachCache[zone]
+    if r == nil then
+        local rec = self.data.zones[zone]
+        r = rec ~= nil and rec.c ~= nil and self.continents[rec.c] == true
+        self.reachCache[zone] = r
+    end
+    return r
+end
+
+-- Place for objectives and turn-ins: inside, or on the same continent with openContinent.
+function World:_within(pidx)
+    return self:_reaches(self.places[pidx][PL_Z])
 end
 
 function World:_levelRange(kind, id)
@@ -370,14 +407,15 @@ function World:_areaSite(pidx, text)
 end
 
 -- Sites of starters/finishers {{"n", id, {places}}, ...}. Returns the site ids and true if an entry exists.
-function World:_singleSites(entries)
+function World:_singleSites(entries, wide)
     local ids, found = {}, false
+    local fits = wide and self._within or self._inside
     for _, ent in ipairs(entries or {}) do
         if ent[1] == "n" or ent[1] == "o" then
             found = true
             local text = ent[1] == "n" and self:NpcName(ent[2]) or self:ObjectName(ent[2])
             for _, pidx in ipairs(ent[3]) do
-                if self:_inside(pidx) then
+                if fits(self, pidx) then
                     local sid = self:_simpleSite(pidx, text, ent[1] == "n" and "npc" or "obj")
                     self.sites[sid].who = self.sites[sid].who or {ent[1], ent[2]}   -- for the interface
                     local present = false
@@ -552,6 +590,11 @@ function World:_build()
             end
         end
     end
+    if self.open then                                   -- zones with a site of the world: their services join
+        for _, t in ipairs(self.tasks) do
+            for _, sid in ipairs(t.sites) do self.touched[self.sites[sid].zone] = true end
+        end
+    end
     self:_link()
     local start = built[4641]
     self.startSite = (start and start.accept.sites[1]) or 1
@@ -624,7 +667,7 @@ function World:_makeQuest(qid, rec, children)
     -- turn-in
     local fin = newTask("T", quest)
     local hasEnder
-    fin.sites, hasEnder = self:_singleSites(rec.e)
+    fin.sites, hasEnder = self:_singleSites(rec.e, true)
     if hasEnder and #fin.sites == 0 then return nil, "führt aus dem Gebiet (Abgabe)", "outside" end
     quest.turnin = fin
     if not self.withDungeons then
@@ -704,7 +747,7 @@ function World:_objective(quest, o)
     end
     local inside = {}
     for _, p in ipairs(places) do
-        if self:_inside(p) then inside[#inside + 1] = p end
+        if self:_within(p) then inside[#inside + 1] = p end
     end
     if #inside == 0 then return nil, string.format("führt aus dem Gebiet (%s)", tostring(text)), "outside" end
     local t = newTask("O", quest)
@@ -815,12 +858,17 @@ function World:FindTask(questId, kind, obj)
 end
 
 -- ------------------------------------------------------------------ travel helpers
+-- A place whose services count: inside the zones, or in a zone with a site of the world (openContinent).
+function World:_served(pidx)
+    return self:_inside(pidx) or (self.open and self.touched[self.places[pidx][PL_Z]] == true)
+end
+
 -- Flight masters and inns of the region: {{kind, npc, name, site, node}}. Adds their sites to world.sites.
 function World:Services()
     local out = {}
     for _, f in ipairs(self.travel.flight) do
         local node, npc, pidx = f[1], f[2], f[3]
-        if self:_inside(pidx) and not truthy(self.places[pidx][PL_D]) then
+        if self:_served(pidx) and not truthy(self.places[pidx][PL_D]) then
             local rec = self.travel.nodes[node] or {}
             local name = string.match(or2(or2(rec.de, rec.n), self:NpcName(npc)), "^[^,]*")
             local p = self.places[pidx]
@@ -830,7 +878,7 @@ function World:Services()
     end
     for _, inn in ipairs(self.travel.inns) do
         local npc, pidx = inn[1], inn[2]
-        if self:_inside(pidx) and not truthy(self.places[pidx][PL_D]) then
+        if self:_served(pidx) and not truthy(self.places[pidx][PL_D]) then
             local p = self.places[pidx]
             local name = self:NpcName(npc)
             local s = newSite(p[PL_WX], p[PL_WY], p[PL_Z], p[PL_X], p[PL_Y], name, "inn", {"n", npc})

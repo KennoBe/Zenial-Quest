@@ -46,6 +46,8 @@ local FLIGHT_OVERHEAD, HEARTH_CAST, HEARTH_COOLDOWN = P.FLIGHT_OVERHEAD, P.HEART
 local HEARTH_MIN_SAVING, RESPAWN_SECS, MAX_MOB_ABOVE = P.HEARTH_MIN_SAVING, P.RESPAWN_SECS, P.MAX_MOB_ABOVE
 local DUNGEON_SECS, DUNGEON_KILLS, LOG_LIMIT = P.DUNGEON_SECS, P.DUNGEON_KILLS, P.LOG_LIMIT
 local HUB_RADIUS, SERVICE_RADIUS = P.HUB_RADIUS, P.SERVICE_RADIUS
+P.GRIND_LOOKBACK = 12        -- display only: a level gap is assigned to a creature step at most this many steps back
+local GRIND_LOOKBACK = P.GRIND_LOOKBACK
 
 local floor, ceil, sqrt, min, max = math.floor, math.ceil, math.sqrt, math.min, math.max
 
@@ -394,6 +396,67 @@ function Planner:Onsite(task, site, level, rem)
     return secs, xp, count
 end
 
+-- Display rule for a level gap: where the extra kills fit. Looks for the last earlier creature step (kill or item
+-- objective, history entries {i, task, site, level}) at most GRIND_LOOKBACK steps back, then for the next such step in
+-- seq, then for the current place; the creature level of the place must be within toLevel - 2 .. fromLevel + 1
+-- (fromLevel = character level when the grind starts, toLevel = the level the step needs), so the creatures still give
+-- fair XP at the end of the grind. A wide gap (four levels or more) therefore never fits: it is a gap of the area. If none fits the gap is marked (gap = true, site = current place, no mob or
+-- kills): the addon then recommends an area. Returns task id, site index, mob key, kill count, gap.
+function Planner:_grindPlace(seq, i, hist, fromLevel, toLevel, secs, curTask, curSite)
+    local sites, tasks = self.sites, self.tasks
+    local function fits(s)
+        local site = sites[s]
+        if not site or site.dungeon ~= 0 or site.level <= 0 then return false end
+        return site.level >= toLevel - 2 and site.level <= fromLevel + 1 and self:_mobOf(site) ~= nil
+    end
+    local at, siteIdx
+    for h = #hist, 1, -1 do
+        local e = hist[h]
+        if i - e.i > GRIND_LOOKBACK then break end
+        if fits(e.site) then at, siteIdx = e.task, e.site break end
+    end
+    if not at then
+        for j = i + 1, #seq do
+            local task = tasks[seq[j]]
+            if task.kind == "O" and (task.unit == "kill" or task.unit == "item") then
+                for _, s in ipairs(task.sites) do
+                    if fits(s) then at, siteIdx = task.id, s break end
+                end
+                if at then break end
+            end
+        end
+    end
+    if not at and curSite and curSite > 0 and fits(curSite) then at, siteIdx = curTask.id, curSite end
+    if not at then return curTask.id, curSite, nil, nil, true end
+    local site = sites[siteIdx]
+    return at, siteIdx, self:_mobOf(site), ceil(secs / fightSecs(site.level, fromLevel, site.elite)), false
+end
+
+-- Source key ("n123") with the most spawns at the site; only creatures. nil if there is none.
+function Planner:_mobOf(site)
+    local best, bestCount
+    for _, c in ipairs(site.comp) do
+        if string.sub(c.key, 1, 1) == "n" and (bestCount == nil or c.count > bestCount) then
+            best, bestCount = c.key, c.count
+        end
+    end
+    return best
+end
+
+-- Extra kills for the level gaps of a route: list of {at = task id, site = site id, kills, mob, secs, toLevel, gap, fromLevel}
+-- in route order (derived from the grind events of Simulate; time, level and XP are not touched).
+function Planner:GrindPlan(seq)
+    local trace, list = {}, {}
+    self:Simulate(seq, nil, trace)
+    for _, ev in ipairs(trace) do
+        if ev.e == "grind" then
+            list[#list + 1] = {at = ev.at, site = ev.site, kills = ev.kills, mob = ev.mob, secs = ev.secs, toLevel = ev.to,
+                gap = ev.gap, fromLevel = ev.fromLevel}
+        end
+    end
+    return list
+end
+
 function Planner:NeedLevel(task, site)
     local lvl
     if task.kind == "A" then lvl = task.quest.req else lvl = 1 end
@@ -441,6 +504,7 @@ function Planner:Simulate(seq, limit, trace, chosen)
         end
     end
     local result
+    local hist = trace and {} or nil                        -- creature steps so far (display of the grind place)
 
     for i = 1, n do
         local task = tasks[seq[i]]
@@ -520,11 +584,21 @@ function Planner:Simulate(seq, limit, trace, chosen)
             local need = self:NeedLevel(task, site)
             if level < need then
                 local secs, gained = self:GrindSecs(level, xp, need)
-                if trace then trace[#trace + 1] = {e = "grind", t = t, secs = secs, to = need, task = task} end
+                if trace then
+                    local at, gs, mob, kills, gap = self:_grindPlace(seq, i, hist, level, need, secs, task,
+                        siteIdx > 0 and siteIdx or pos)
+                    trace[#trace + 1] = {e = "grind", t = t, secs = secs, to = need, task = task,
+                        at = at, site = gs, mob = mob, kills = kills, gap = gap, fromLevel = level}
+                end
                 t = t + secs
                 grind = grind + secs
                 totalXp = totalXp + gained
                 level, xp = need, 0.0
+            end
+
+            if hist and kind == "O" and site ~= nil and site.dungeon == 0 and site.level > 0
+                and (task.unit == "kill" or task.unit == "item") and self:_mobOf(site) then
+                hist[#hist + 1] = {i = i, task = task.id, site = siteIdx, level = level}
             end
 
             local gained = 0.0

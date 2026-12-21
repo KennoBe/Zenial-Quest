@@ -20,6 +20,9 @@ W.RACES = {orc = 2, untot = 16, tauren = 32, troll = 128}
 W.CLASSES = {krieger = 1, paladin = 2, jaeger = 4, schurke = 8, priester = 16, schamane = 64,
     magier = 128, hexer = 256, druide = 1024}
 
+-- A place of the data set is an array (see the data file header and zenialquest_data.py).
+local PL_Z, PL_X, PL_Y, PL_WX, PL_WY, PL_S, PL_N, PL_R, PL_LV, PL_EL, PL_D = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+
 W.ASSUMED_COUNT = 8           -- objective without a count in the data set
 W.ASSUMED_YIELD_NPC = 0.35    -- drop chance of an item from a creature, when unknown
 W.ASSUMED_YIELD_OBJECT = 1.0  -- items from an object, when unknown
@@ -172,17 +175,17 @@ end
 function World:_fitBounds()
     self.bounds = {}
     for z in pairs(self.zones) do
-        local px, py, pwx, pwy, c = {}, {}, {}, {}, nil
+        local px, py, pwx, pwy = {}, {}, {}, {}
         for _, p in ipairs(self.places) do
-            if p.z == z and not truthy(p.d) then
-                px[#px + 1], py[#py + 1], pwx[#pwx + 1], pwy[#pwy + 1] = p.x, p.y, p.wx, p.wy
-                c = c or p.c
+            if p[PL_Z] == z and not truthy(p[PL_D]) then
+                px[#px + 1], py[#py + 1], pwx[#pwx + 1], pwy[#pwy + 1] = p[PL_X], p[PL_Y], p[PL_WX], p[PL_WY]
             end
         end
         if #px >= 2 then
             local maxx, bx = ols(py, pwx)
             local maxy, by = ols(px, pwy)
-            self.bounds[z] = {maxx + 100 * bx, maxy + 100 * by, maxx, maxy, c}
+            local zone = self.data.zones[z]
+            self.bounds[z] = {maxx + 100 * bx, maxy + 100 * by, maxx, maxy, zone and zone.c}
         end
     end
 end
@@ -217,7 +220,7 @@ function World:_addSite(site)
 end
 
 function World:_inside(pidx)
-    return self.zones[self.places[pidx].z] == true
+    return self.zones[self.places[pidx][PL_Z]] == true
 end
 
 function World:_levelRange(kind, id)
@@ -233,8 +236,8 @@ function World:_simpleSite(pidx, text, kind)
     local key = "single|" .. pidx .. "|" .. text
     if self._cache[key] then return self._cache[key] end
     local p = self.places[pidx]
-    local s = newSite(p.wx, p.wy, p.z, p.x, p.y, text, kind, {"p", pidx})
-    s.dungeon = p.d or 0
+    local s = newSite(p[PL_WX], p[PL_WY], p[PL_Z], p[PL_X], p[PL_Y], text, kind, {"p", pidx})
+    s.dungeon = p[PL_D] or 0
     self._cache[key] = self:_addSite(s)
     return self._cache[key]
 end
@@ -250,19 +253,20 @@ function World:_areaSite(pidx, text)
     local key = "area|" .. pidx .. "|" .. text
     if self._cache[key] then return self._cache[key] end
     local p = self.places[pidx]
-    local dungeon = p.d or 0
-    local s = newSite(p.wx, p.wy, p.z, p.x, p.y, text, truthy(dungeon) and "dungeon" or "area", {"p", pidx})
+    local dungeon = p[PL_D] or 0
+    local s = newSite(p[PL_WX], p[PL_WY], p[PL_Z], p[PL_X], p[PL_Y], text, truthy(dungeon) and "dungeon" or "area", {"p", pidx})
     s.dungeon = dungeon
     local comp = {}
-    for _, src in ipairs(p.s or {}) do
-        local kind, id = keyParts(src[1])
-        local cnt = src[2]
+    local sources = p[PL_S] or {}                                     -- flat: key, count, key, count, ...
+    for i = 1, #sources, 2 do
+        local kind, id = keyParts(sources[i])
+        local cnt = sources[i + 1]
         if truthy(dungeon) then cnt = or2(cnt, W.DUNGEON_SOURCE_COUNT) end
-        comp[#comp + 1] = {key = src[1], kind = kind, id = id, count = cnt}
+        comp[#comp + 1] = {key = sources[i], kind = kind, id = id, count = cnt}
     end
     table.sort(comp, compLess)
     s.comp = comp
-    local n = p.n
+    local n = p[PL_N]
     if not truthy(n) then
         if truthy(dungeon) then
             n = 0
@@ -273,8 +277,8 @@ function World:_areaSite(pidx, text)
         if not truthy(n) then n = 1 end
     end
     s.n = n
-    s.spread = p.r or 0
-    s.level = p.lv or 0
+    s.spread = p[PL_R] or 0
+    s.level = p[PL_LV] or 0
     -- a creature with an implausible level span (Echeyakee 16-60): use its lower level
     local wide = false
     local spans = {}
@@ -299,7 +303,7 @@ function World:_areaSite(pidx, text)
             self.levelFixes[comp[1].key] = true
         end
     end
-    s.elite = truthy(p.el) or truthy(dungeon)
+    s.elite = truthy(p[PL_EL]) or truthy(dungeon)
     self._cache[key] = self:_addSite(s)
     return self._cache[key]
 end
@@ -543,12 +547,14 @@ function World:_makeQuest(qid, rec, children)
     return quest
 end
 
--- Yield per source key. `given` is the data set's {source: yield}. Missing ones are assumed.
+-- Yield per source key. `given` is the data set's flat list {source, yield, source, yield, ...}. Missing ones are assumed.
 -- Returns the yields and the number of assumed ones.
 function World:_yields(given, siteIds, unit)
     local out = {}
-    for k, v in pairs(given or {}) do
-        if v ~= nil and v > 0 then out[k] = v end
+    given = given or {}
+    for i = 1, #given, 2 do
+        local v = given[i + 1]
+        if v ~= nil and v > 0 then out[given[i]] = v end
     end
     local keys = {}
     for _, sid in ipairs(siteIds) do
@@ -571,7 +577,7 @@ end
 -- Adds the objective to the quest. Returns the task, or nil and a skip reason.
 function World:_objective(quest, o)
     local typ = o.t
-    local ident = o.id
+    local ident = o.id                                               -- the id number (kind follows from the type)
     local talk = false
     local unit, text
     if typ == "rep" then
@@ -579,16 +585,16 @@ function World:_objective(quest, o)
     elseif typ == "hint" or typ == "explore" then
         unit, text = "explore", or2(o.x, "Ort aufsuchen")
     elseif typ == "kill" or typ == "use" then
-        unit, text = typ, self:NpcName(ident[2])
-        local npc = self.npcs[ident[2]]
+        unit, text = typ, self:NpcName(ident)
+        local npc = self.npcs[ident]
         local friendly = npc and npc.f == "H"
         if typ == "kill" and friendly and not truthy(o.c) then
             unit, talk = "use", true                                  -- "kill" a friendly NPC without a count: speak to him
         end
     elseif typ == "object" then
-        unit, text = "object", self:ObjectName(ident[2])
+        unit, text = "object", self:ObjectName(ident)
     elseif typ == "item" then
-        unit, text = "item", self:ItemName(ident[2])
+        unit, text = "item", self:ItemName(ident)
     else
         return nil, string.format("Ziel ohne Fundort in den Daten (%s)", tostring(typ))
     end
@@ -709,20 +715,20 @@ function World:Services()
     local out = {}
     for _, f in ipairs(self.travel.flight) do
         local node, npc, pidx = f[1], f[2], f[3]
-        if self:_inside(pidx) and not truthy(self.places[pidx].d) then
+        if self:_inside(pidx) and not truthy(self.places[pidx][PL_D]) then
             local rec = self.travel.nodes[node] or {}
             local name = string.match(or2(or2(rec.de, rec.n), self:NpcName(npc)), "^[^,]*")
             local p = self.places[pidx]
-            local s = newSite(p.wx, p.wy, p.z, p.x, p.y, name, "flight", {"n", npc})
+            local s = newSite(p[PL_WX], p[PL_WY], p[PL_Z], p[PL_X], p[PL_Y], name, "flight", {"n", npc})
             out[#out + 1] = {kind = "flight", npc = npc, name = name, site = self:_addSite(s), node = node}
         end
     end
     for _, inn in ipairs(self.travel.inns) do
         local npc, pidx = inn[1], inn[2]
-        if self:_inside(pidx) and not truthy(self.places[pidx].d) then
+        if self:_inside(pidx) and not truthy(self.places[pidx][PL_D]) then
             local p = self.places[pidx]
             local name = self:NpcName(npc)
-            local s = newSite(p.wx, p.wy, p.z, p.x, p.y, name, "inn", {"n", npc})
+            local s = newSite(p[PL_WX], p[PL_WY], p[PL_Z], p[PL_X], p[PL_Y], name, "inn", {"n", npc})
             out[#out + 1] = {kind = "inn", npc = npc, name = name, site = self:_addSite(s), node = 0}
         end
     end

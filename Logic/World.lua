@@ -11,6 +11,13 @@ local _, NS = ...
 --           sortOnly = nil, maxQuestLevel = 20, dungeons = false, elite = false})
 -- race and class are a name from W.RACES / W.CLASSES or the bit itself (up to 2^33, checked with arithmetic, the
 -- client's bit library only has 32 bits).
+-- In the game two more options carry the character's state (both sets of quest ids, both optional):
+--   completed  quests the character has turned in: never part of the world, but they count as done prerequisites
+--              (and strike the quests that exclude them);
+--   active     quests in the log: the game has offered them, so prerequisite and exclusion checks never strike them.
+-- Every struck quest has a reason: world.skipped[qid] is the German text of the prototype (reports, tests),
+-- world.skipCode[qid] = {code, other quest id or level} for the interface: "level", "dungeon", "elite", "prereq",
+-- "parent", "excl", "outside", "objective".
 -- Yields are keyed by the source key of the data ("n123"); site.comp is an array of {key, kind, id, count}.
 -- Values the data lacks are estimated and listed in world.assumptions (xp, count, yield, talk: {{quest id, text}}).
 local W = {}
@@ -124,13 +131,15 @@ function W.New(data, opts)
     self.sortOnly = opts.sortOnly and setOf(opts.sortOnly) or nil
     self.maxQuestLevel = opts.maxQuestLevel or 20
     self.withDungeons, self.withElite = opts.dungeons and true or false, opts.elite and true or false
+    self.completed = opts.completed or {}
+    self.active = opts.active or {}
     self.data = data
     self.build = tostring(data.game or "")
     self.revision = data.revision
     self.places, self.q, self.npcs, self.objects, self.items = data.places, data.quests, data.npcs, data.objects, data.items
     self.travel = data.travel
     self.sites, self.tasks, self.quests, self.questIds = {}, {}, {}, {}
-    self.skipped = {}
+    self.skipped, self.skipCode = {}, {}
     self.xpForLevel = {}
     for level, xp in pairs(W.XP_FOR_LEVEL) do self.xpForLevel[level] = xp end
     self.assumptions = {xp = {}, count = {}, yield = {}, talk = {}}
@@ -188,6 +197,24 @@ function World:_fitBounds()
             self.bounds[z] = {maxx + 100 * bx, maxy + 100 * by, maxx, maxy, zone and zone.c}
         end
     end
+end
+
+-- Zone of the data set (area id) for a map id of the game (C_Map), only zones of this world.
+function World:MapZone(mapID)
+    for z in pairs(self.zones) do
+        local rec = self.data.zones[z]
+        if rec and rec.m == mapID then return z end
+    end
+    return nil
+end
+
+-- World yards of a point in percent (0..100) of a zone of this world, by the fit of _fitBounds; nil outside.
+function World:WorldPos(zone, zx, zy)
+    local b = self.bounds[zone]
+    if not b then return nil end
+    local wx = b[3] + (b[1] - b[3]) / 100 * zy
+    local wy = b[4] + (b[2] - b[4]) / 100 * zx
+    return wx, wy
 end
 
 function World:EstimateXp(level)
@@ -332,7 +359,8 @@ end
 
 -- ------------------------------------------------------------------ quests
 -- true = candidate, false = silently ignored.
-function World:_candidate(rec)
+function World:_candidate(rec, qid)
+    if qid and self.completed[qid] then return false end
     local r, cl = rec.r or 0, rec.cl or 0
     if truthy(r) and not sharesBit(r, self.raceBit) then return false end
     if truthy(cl) and not sharesBit(cl, self.classBit) then return false end
@@ -370,19 +398,21 @@ function World:_build()
     self._cache = {}
     local wanted = {}
     for _, qid in ipairs(self.allIds) do
-        if self:_candidate(self.q[qid]) then wanted[#wanted + 1] = qid end
+        if self:_candidate(self.q[qid], qid) then wanted[#wanted + 1] = qid end
     end
     local children = {}
     for _, qid in ipairs(self.allIds) do
         for _, c in ipairs(self.q[qid].ch or {}) do children[c] = qid end
     end
     local built = {}
+    local completed = self.completed
     for _, qid in ipairs(wanted) do
-        local quest, reason = self:_makeQuest(qid, self.q[qid], children)
+        local quest, reason, code, arg = self:_makeQuest(qid, self.q[qid], children)
         if quest then
             built[qid] = quest
         elseif truthy(reason) then
             self.skipped[qid] = reason
+            self.skipCode[qid] = {code, arg}
         end
     end
     -- A quest struck by `excl` can be a prerequisite or main quest of another one: check again until nothing changes.
@@ -392,24 +422,24 @@ function World:_build()
             changed = false
             for _, qid in ipairs(wanted) do
                 local quest = built[qid]
-                if quest then
-                    local bad
+                if quest and not self.active[qid] then
+                    local bad, code
                     if truthy(quest.pre_group) and (function()
                         for _, p in ipairs(quest.pre_group) do
-                            if not built[p] then return true end
+                            if not built[p] and not completed[p] then return true end
                         end
                         return false
                     end)() then
-                        bad = "Vorquest fehlt im Plan"
+                        bad, code = "Vorquest fehlt im Plan", "prereq"
                     elseif truthy(quest.pre_single) and (function()
                         for _, p in ipairs(quest.pre_single) do
-                            if built[p] then return false end
+                            if built[p] or completed[p] then return false end
                         end
                         return true
                     end)() then
-                        bad = "Vorquest fehlt im Plan"
-                    elseif truthy(quest.parent) and not built[quest.parent] then
-                        bad = "Hauptquest fehlt im Plan"
+                        bad, code = "Vorquest fehlt im Plan", "prereq"
+                    elseif truthy(quest.parent) and not built[quest.parent] and not self.active[quest.parent] then
+                        bad, code = "Hauptquest fehlt im Plan", "parent"
                     end
                     if bad then
                         local first
@@ -418,6 +448,7 @@ function World:_build()
                         else first = quest.parent end
                         local why = self.skipped[first]
                         self.skipped[qid] = bad .. (why and (" (" .. why .. ")") or "")
+                        self.skipCode[qid] = {code, first}
                         built[qid] = nil
                         changed = true
                     end
@@ -429,8 +460,16 @@ function World:_build()
             local quest = built[qid]
             if quest then
                 for _, other in ipairs(quest.excl or {}) do
-                    if built[other] and other > qid then
+                    if completed[other] and not self.active[qid] then      -- the character took the other one
+                        self.skipped[qid] = "schließt sich mit " .. other .. " aus"
+                        self.skipCode[qid] = {"excl", other}
+                        built[qid] = nil
+                        struck = true
+                        break
+                    end
+                    if built[other] and other > qid and not self.active[other] then
                         self.skipped[other] = "schließt sich mit " .. qid .. " aus"
+                        self.skipCode[other] = {"excl", qid}
                         built[other] = nil
                         struck = true
                     end
@@ -500,10 +539,10 @@ function World:_makeQuest(qid, rec, children)
     end
     if #acc.sites == 0 then return nil, "" end                       -- starts outside the region
     if quest.level > self.maxQuestLevel then
-        return nil, string.format("später (Queststufe %d)", quest.level)
+        return nil, string.format("später (Queststufe %d)", quest.level), "level", quest.level
     end
-    if kinds.dungeon and not self.withDungeons then return nil, "Dungeonquest (Schalter aus)" end
-    if kinds.elite and not self.withElite then return nil, "Gruppenquest (Schalter aus)" end
+    if kinds.dungeon and not self.withDungeons then return nil, "Dungeonquest (Schalter aus)", "dungeon" end
+    if kinds.elite and not self.withElite then return nil, "Gruppenquest (Schalter aus)", "elite" end
     quest.accept = acc
 
     -- XP
@@ -517,15 +556,15 @@ function World:_makeQuest(qid, rec, children)
 
     -- objectives
     for _, o in ipairs(rec.o or {}) do
-        local t, reason = self:_objective(quest, o)
-        if reason then return nil, reason end
+        local t, reason, code = self:_objective(quest, o)
+        if reason then return nil, reason, code end
     end
 
     -- turn-in
     local fin = newTask("T", quest)
     local hasEnder
     fin.sites, hasEnder = self:_singleSites(rec.e)
-    if hasEnder and #fin.sites == 0 then return nil, "führt aus dem Gebiet (Abgabe)" end
+    if hasEnder and #fin.sites == 0 then return nil, "führt aus dem Gebiet (Abgabe)", "outside" end
     quest.turnin = fin
     if not self.withDungeons then
         local dungeon = false
@@ -539,7 +578,7 @@ function World:_makeQuest(qid, rec, children)
                 if truthy(self.sites[s].dungeon) then dungeon = true end
             end
         end
-        if dungeon then return nil, "Dungeonquest (Schalter aus)" end
+        if dungeon then return nil, "Dungeonquest (Schalter aus)", "dungeon" end
     end
     quest.tasks = {acc}
     for _, t in ipairs(quest.objs) do quest.tasks[#quest.tasks + 1] = t end
@@ -581,7 +620,7 @@ function World:_objective(quest, o)
     local talk = false
     local unit, text
     if typ == "rep" then
-        return nil, "Ziel braucht Ruf (nicht planbar)"
+        return nil, "Ziel braucht Ruf (nicht planbar)", "objective"
     elseif typ == "hint" or typ == "explore" then
         unit, text = "explore", or2(o.x, "Ort aufsuchen")
     elseif typ == "kill" or typ == "use" then
@@ -596,17 +635,17 @@ function World:_objective(quest, o)
     elseif typ == "item" then
         unit, text = "item", self:ItemName(ident)
     else
-        return nil, string.format("Ziel ohne Fundort in den Daten (%s)", tostring(typ))
+        return nil, string.format("Ziel ohne Fundort in den Daten (%s)", tostring(typ)), "objective"
     end
     local places = o.p or {}
     if #places == 0 then
-        return nil, string.format("Ziel ohne Fundort in den Daten (%s)", tostring(text))
+        return nil, string.format("Ziel ohne Fundort in den Daten (%s)", tostring(text)), "objective"
     end
     local inside = {}
     for _, p in ipairs(places) do
         if self:_inside(p) then inside[#inside + 1] = p end
     end
-    if #inside == 0 then return nil, string.format("führt aus dem Gebiet (%s)", tostring(text)) end
+    if #inside == 0 then return nil, string.format("führt aus dem Gebiet (%s)", tostring(text)), "outside" end
     local t = newTask("O", quest)
     t.unit, t.text = unit, text
     if unit == "explore" then

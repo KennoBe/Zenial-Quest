@@ -13,6 +13,11 @@ local _, NS = ...
 -- "done_on_the_way" plus t, task, site, level (as in the prototype). chosen (optional table) receives task id -> site.
 -- Task and site numbers are those of the World (1-based, see World.lua).
 --
+-- Live state (the game): opts.live = true adds one site for the character. planner:SetState{x, y, level, xp,
+-- accepted = {[quest id] = true}, remaining = {[task id] = units left}, nodes = {[flight node id] = true},
+-- bind = inn npc id or nil, hearthIn = seconds until the hearthstone is ready} then makes every simulation start
+-- there instead of at world.startSite with level startLevel and an empty log. Without SetState nothing changes.
+--
 -- Time slices: the addon may compute only a few milliseconds per frame. opts.yield (optional) is called after every
 -- opts.yieldEvery-th simulation (default 1) and inside the neighbour search of New; the addon calls coroutine.yield()
 -- in it and resumes the coroutine next frame. A slice is therefore at most one simulation (plus the work between two
@@ -151,6 +156,13 @@ function P.New(world, opts)
     self.simCount = 0
     self.services = world:Services()                        -- adds the service sites
     local sites = self.sites
+    if opts.live then                                       -- the character's own site, moved by SetState
+        local first = sites[world.startSite]
+        sites[#sites + 1] = {idx = #sites + 1, x = first.x, y = first.y, zone = first.zone, zx = first.zx,
+            zy = first.zy, label = "", kind = "player", ref = nil, dungeon = 0, comp = {}, n = 1, spread = 0,
+            level = 0, elite = false}
+        self.playerSite = #sites
+    end
     local nSites = #sites
     self.sx, self.sy = {}, {}
     for i = 1, nSites do self.sx[i], self.sy[i] = sites[i].x, sites[i].y end
@@ -209,6 +221,7 @@ function P.New(world, opts)
         end
     end
     self.xpNeed = world.xpForLevel
+    self.startPos = world.startSite
     self:_neighbours()
     -- everything that has to come before or after a task, direct or through other tasks
     self.before, self.after = {}, {}
@@ -473,10 +486,42 @@ end
 -- ------------------------------------------------------------------ simulation
 -- Walks the route. Returns seconds, level as float, total XP, grind seconds.
 -- trace: array that receives one table per event (for the report). chosen: table that receives task id -> site used.
+-- Moves the character's site and sets the state every simulation starts from (see the header). Needs opts.live.
+function Planner:SetState(st)
+    assert(self.playerSite, "SetState needs Planner.New(world, {live = true})")
+    local ps = self.playerSite
+    local site = self.sites[ps]
+    if st.x and st.y then
+        site.x, site.y = st.x, st.y
+        self.sx[ps], self.sy[ps] = st.x, st.y
+        local row = {}
+        for k = 1, #self.flights do row[k] = self:_run(ps, self.flights[k].site) end
+        self.s2f[ps] = row
+        local list = {}
+        for k = 1, #self.flights do
+            if row[k] * RUN_SPEED / DETOUR <= SERVICE_RADIUS then list[#list + 1] = k end
+        end
+        self.siteFlight[ps] = list
+    end
+    local mask = 0
+    for k, f in ipairs(self.flights) do
+        if st.nodes and st.nodes[f.node] then mask = mask + self.pow2[k] end
+    end
+    local bind = 0
+    for k, inn in ipairs(self.inns) do
+        if st.bind and inn.npc == st.bind then bind = k end
+    end
+    local open = 0
+    for _ in pairs(st.accepted or {}) do open = open + 1 end
+    self.startPos = ps
+    self.state = {level = st.level or self.startLevel, xp = st.xp or 0.0, accepted = st.accepted or {},
+        remaining = st.remaining or {}, mask = mask, bind = bind, hsReady = st.hearthIn or 0.0, open = open}
+end
+
 function Planner:Simulate(seq, limit, trace, chosen)
     local tasks, sites = self.tasks, self.sites
     local xpNeed = self.xpNeed
-    local pos = self.w.startSite
+    local pos = self.startPos
     local t = 0.0
     local level, xp, totalXp, grind = self.startLevel, 0.0, 0.0, 0.0
     local accepted, done = {}, {}
@@ -485,6 +530,13 @@ function Planner:Simulate(seq, limit, trace, chosen)
     local bind, hsReady = 0, 0.0
     local lastDungeon, lastDungeonStep = 0, -9
     local openQuests = 0
+    local st = self.state
+    if st then
+        level, xp = st.level, st.xp
+        for q in pairs(st.accepted) do accepted[q] = true end
+        for k, v in pairs(st.remaining) do remaining[k] = v end
+        mask, bind, hsReady, openQuests = st.mask, st.bind, st.hsReady, st.open
+    end
     local n = #seq
     local ninn = #self.inns
     local future = nil
@@ -772,7 +824,7 @@ function Planner:_insertChain(seq, chain)
         local posmap = positions(seq)
         local lo, hi = self:_window(seq, posmap, task.id)
         local cands = {}
-        local startSite = self.w.startSite
+        local startSite = self.startPos
         for g = lo, hi do
             if #task.sites == 0 then
                 cands[#cands + 1] = {0.0, g}

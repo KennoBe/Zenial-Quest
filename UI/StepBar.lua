@@ -13,13 +13,13 @@ NS.UI = UI
 
 local WIDTH_DEFAULT, WIDTH_MIN, WIDTH_MAX = 392, 340, 560
 local HEIGHT_MIN, HEIGHT_MAX = 160, 760
-local DEFAULT_ROWS, MAX_ROWS = 4, 12     -- next steps without a saved height / at most
-local TOP_H, HEAD_H = 30, 62             -- the zone line with the buttons; the whole head with the experience bar
-local ROW_H, LINE_H, EVENT_H, FOOT_H = 46, 20, 14, 24
+local DEFAULT_ROWS, MIN_ROWS, MAX_ROWS = 4, 3, 12   -- next steps without a saved height / always / at most
+local TOP_H, HEAD_H = 26, 40             -- the zone line with the buttons; the whole head with the experience bar
+local ROW_H, LINE_H, EVENT_H, FOOT_H = 34, 18, 14, 18
 local THREAD_X, LEFT_X, RIGHT_X = 22, 40, 14   -- the thread (centre), the text column, the right margin
 local NODE_CUR, NODE_ROW = 18, 10        -- node sizes: the current step, a next step
-local NODE_CUR_Y, NODE_ROW_Y = 28, 16    -- node centre under the top of the card / of a row
-local STRIP_Y = 52                       -- the target strip starts here in the card, whatever the card shows
+local NODE_CUR_Y, NODE_ROW_Y = 27, 11    -- node centre under the top of the card / of a row
+local STRIP_Y = 42                       -- the target strip starts here in the card, whatever the card shows
 local BOTTOM, GRIP_SIZE = 14, 12         -- room under the last line: the resize grip sits in it, never on the content
 local TEXT_L, TEXT_R = LEFT_X, RIGHT_X   -- card texts: left and right edge
 local COUNT_W, BAR_W = 34, 48            -- objective counter and bar at the right of a line
@@ -344,12 +344,12 @@ local function newRow(frame, i)
     row.node:SetY(NODE_ROW_Y)
     row.same = K.Dot(row, "gold", 4)                             -- same quest as the current step
     row.same:SetPoint("CENTER", row.node.ring, "CENTER", 0, 0)
-    row.title = text(row, "body", "text"); put(row.title, row, LEFT_X, 9, RIGHT_X + TIME_W + ITEM_ICON + 12)
+    row.title = text(row, "body", "text"); put(row.title, row, LEFT_X, 3, RIGHT_X + TIME_W + ITEM_ICON + 12)
     row.time = text(row, "caption", "dim", "RIGHT"); row.time:SetWidth(TIME_W)
-    row.time:ClearAllPoints(); row.time:SetPoint("TOPRIGHT", row, "TOPRIGHT", -RIGHT_X, -11)
+    row.time:ClearAllPoints(); row.time:SetPoint("TOPRIGHT", row, "TOPRIGHT", -RIGHT_X, -5)
     row.item = row:CreateTexture(nil, "ARTWORK"); row.item:SetSize(ITEM_ICON, ITEM_ICON)    -- the use item, display only
-    row.item:SetPoint("TOPRIGHT", row, "TOPRIGHT", -(RIGHT_X + TIME_W + 6), -8); row.item:Hide()
-    row.detail = text(row, "caption", "dim"); put(row.detail, row, LEFT_X, 27, RIGHT_X)
+    row.item:SetPoint("TOPRIGHT", row, "TOPRIGHT", -(RIGHT_X + TIME_W + 6), -3); row.item:Hide()
+    row.detail = text(row, "caption", "dim"); put(row.detail, row, LEFT_X, 18, RIGHT_X)
     draggable(row, frame)
     row:SetScript("OnClick", function(self, button) UI.RowClick(self, self.step, button) end)
     row:SetScript("OnEnter", function(self) self.hover:Show(); if self.step then UI.StepTooltip(self, self.step) end end)
@@ -441,10 +441,23 @@ local function build()
     frame.xp.gain = frame.xp:CreateTexture(nil, "ARTWORK")
     frame.xp.gain:SetPoint("TOPLEFT", frame.xp.fill, "TOPRIGHT", 0, 0); frame.xp.gain:SetPoint("BOTTOMLEFT", frame.xp.fill, "BOTTOMRIGHT", 0, 0)
     Th.Tint(frame.xp.gain, "SetColorTexture", "gold", .4)
+    -- the two experience texts are kept for the tooltip of the head, not shown in the window (height)
     frame.xpLeft = text(frame.header, "caption", "dim"); put(frame.xpLeft, frame.header, 14, TOP_H + 12, 14)
     frame.xpGain = text(frame.header, "caption", "dim", "RIGHT")
     frame.xpGain:ClearAllPoints(); frame.xpGain:SetPoint("TOPRIGHT", frame.header, "TOPRIGHT", -14, -(TOP_H + 12))
     frame.xpGain:SetWidth(250)
+    frame.xpLeft:SetAlpha(0); frame.xpGain:SetAlpha(0)
+    frame.header:SetScript("OnEnter", function(self)
+        local tip = _G.GameTooltip
+        if not (tip and tip.SetOwner) or not frame.xp:IsShown() then return end
+        tip:SetOwner(self, "ANCHOR_TOP")
+        tip:AddLine(frame.band:GetText() or "", Th.PaletteColor("gold"))
+        tip:AddLine(frame.xpLeft:GetText() or "", Th.PaletteColor("text"))
+        local gain = frame.xpGain:GetText()
+        if gain and gain ~= "" then tip:AddLine(gain, Th.PaletteColor("textSoft")) end
+        tip:Show()
+    end)
+    frame.header:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
     frame.headLine = frame:CreateTexture(nil, "ARTWORK")        -- under the head
     frame.headLine:SetHeight(1)
     frame.headLine:SetPoint("TOPLEFT", frame, "TOPLEFT", 1, -HEAD_H); frame.headLine:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -1, -HEAD_H)
@@ -492,12 +505,12 @@ local function build()
     card.sep:SetHeight(1)
     card.sep:SetPoint("BOTTOMLEFT", card, "BOTTOMLEFT", LEFT_X, 0); card.sep:SetPoint("BOTTOMRIGHT", card, "BOTTOMRIGHT", -RIGHT_X, 0)
     Th.Tint(card.sep, "SetColorTexture", "line")
-    frame.lead = text(card, "caption", "goldDim"); put(frame.lead, card, LEFT_X, 8, 100)
-    frame.title = text(card, "title", "goldText"); put(frame.title, card, LEFT_X, 24, 100)
+    frame.lead = text(card, "caption", "goldDim"); put(frame.lead, card, LEFT_X, 5, 100)
+    frame.title = text(card, "title", "goldText"); put(frame.title, card, LEFT_X, 18, 100)
     frame.arrow = K.Icon(card, "chevronRight", 18, "gold")
-    frame.arrow:SetPoint("TOPRIGHT", card, "TOPRIGHT", -(RIGHT_X + 58), -26)
+    frame.arrow:SetPoint("TOPRIGHT", card, "TOPRIGHT", -(RIGHT_X + 58), -20)
     frame.distance = text(card, "heading", "goldBright", "RIGHT"); frame.distance:SetWidth(56)
-    frame.distance:ClearAllPoints(); frame.distance:SetPoint("TOPRIGHT", card, "TOPRIGHT", -RIGHT_X, -28)
+    frame.distance:ClearAllPoints(); frame.distance:SetPoint("TOPRIGHT", card, "TOPRIGHT", -RIGHT_X, -22)
     frame.where = text(card, "caption", "textSoft"); put(frame.where, card, LEFT_X, STRIP_Y, RIGHT_X)
 
     -- the next steps (rows are made when the height has room for them), and the line under them
@@ -752,7 +765,7 @@ local function fillCard(card, step, width)
     frame.lead:SetText(Tx.StepLead(step, verb)); frame.title:SetText(name)
     local y = STRIP_Y
     local room = stripHeight()
-    if room > 0 then y = y + room + 8 end
+    if room > 0 then y = y + room + 6 end
     local where = step.kind ~= "O" and whereText(step) or nil
     frame.where:SetText(where or ""); frame.where:SetShown(where ~= nil)
     if where then put(frame.where, card, LEFT_X, y, RIGHT_X); y = y + LINE_H end
@@ -764,8 +777,8 @@ local function fillCard(card, step, width)
     end
     local own = step.kind == "O" and step.obj and goals[step.obj] or nil   -- the objective the step is about
     if own and own.need > 0 and not preview then
-        fillProgress(card, y + 4, width, own)
-        y = y + 4 + MAIN_H + 10
+        fillProgress(card, y + 2, width, own)
+        y = y + 2 + MAIN_H + 6
     else
         hideProgress(card)
     end
@@ -791,7 +804,7 @@ local function fillCard(card, step, width)
         end
     end
     hideLines(card, shown + 1, events + 1)
-    return y + 12
+    return y + 6
 end
 
 local function showStatus(frame, message)
@@ -898,7 +911,7 @@ function UI.RefreshStepBar()
     local maxHeight = frame.sizing and frame:GetHeight() or cfg().h
     local fit = DEFAULT_ROWS
     if type(maxHeight) == "number" then
-        fit = clamp(math.floor((maxHeight - top - FOOT_H - BOTTOM) / ROW_H), 0, MAX_ROWS)
+        fit = clamp(math.floor((maxHeight - top - FOOT_H - BOTTOM) / ROW_H), MIN_ROWS, MAX_ROWS)
     end
     local offset = math.max(0, math.min(frame.offset or 0, total - 1 - math.max(1, fit)))
     frame.offset = offset
@@ -938,7 +951,7 @@ function UI.RefreshStepBar()
     local foot = count > 0 and footText(steps, offset + 1 + count) or nil
     frame.foot:SetText(foot or "")
     frame.foot:SetShown(foot ~= nil)
-    if foot then put(frame.foot, frame, LEFT_X, top + count * ROW_H + 4, RIGHT_X + GRIP_SIZE) end
+    if foot then put(frame.foot, frame, LEFT_X, top + count * ROW_H + 2, RIGHT_X + GRIP_SIZE) end
     if not frame.sizing then
         frame:SetHeight(top + count * ROW_H + (foot and FOOT_H or 0) + BOTTOM)
     end

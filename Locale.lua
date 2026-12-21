@@ -104,7 +104,7 @@ NS.Labels = {
     aboutMinute = tr("etwa eine Minute", "about a minute"),
     dropsFrom = tr("Droppt bei", "Drops from"),
     targets = tr("Ziele", "Targets"),
-    moreTargets = tr("+%d weitere", "+%d more"),
+    moreTargets = tr("+%d", "+%d"),
     chance = tr("%d %%", "%d%%"),
 }
 local L = NS.Labels

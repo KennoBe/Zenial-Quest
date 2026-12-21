@@ -5,11 +5,11 @@ local Q, L, Form = NS.Quest, NS.Labels, NS.Form
 local UI = NS.UI or {}
 NS.UI = UI
 
-local DEFAULT = {goal = "schnell", dungeons = false, elite = false, classQuests = true, stepBarShown = true, mapLineShown = true, targetsShown = true,
+local DEFAULT = {goal = "schnell", dungeons = false, elite = false, classQuests = true, stepBarShown = true, mapLineShown = true, miniMapShown = true, tooltipLines = true, targetsShown = true,
     markTargets = true, arrowShown = true, autoAccept = false, autoTurnIn = false,
     measureGrind = false}
 
-local UI_KEYS = {stepBarShown = true, mapLineShown = true, targetsShown = true, markTargets = true, arrowShown = true,
+local UI_KEYS = {stepBarShown = true, mapLineShown = true, miniMapShown = true, tooltipLines = true, targetsShown = true, markTargets = true, arrowShown = true,
     autoAccept = true, autoTurnIn = true, measureGrind = true}
 
 local function context()
@@ -30,10 +30,13 @@ local function context()
             elseif key == "mapLineShown" then
                 Q.db.ui.mapLineShown = value
                 if NS.MapLine then NS.MapLine.Refresh() end
+            elseif key == "miniMapShown" then
+                Q.db.ui.miniMapShown = value
+                if NS.MiniMap then NS.MiniMap.Refresh() end
             elseif key == "arrowShown" then
                 Q.db.ui.arrowShown = value
                 if UI.Arrow and UI.Arrow.Refresh then UI.Arrow.Refresh() end
-            elseif key == "autoAccept" or key == "autoTurnIn" or key == "measureGrind" then
+            elseif key == "autoAccept" or key == "autoTurnIn" or key == "measureGrind" or key == "tooltipLines" then
                 Q.db.ui[key] = value
             elseif key == "targetsShown" or key == "markTargets" then
                 Q.db.ui[key] = value
@@ -63,7 +66,9 @@ function UI.BuildSettings(page, view)
     form:Card(L.cardDisplay)
     form:Toggle({key = "stepBarShown", label = L.showStepBar})
     form:Toggle({key = "mapLineShown", label = L.showMapLine})
+    form:Toggle({key = "miniMapShown", label = L.showMiniMap})
     form:Toggle({key = "arrowShown", label = L.showArrow})
+    form:Toggle({key = "tooltipLines", label = L.showTooltips})
     form:Toggle({key = "targetsShown", label = L.showTargets})
     -- what acts for the player
     form:Card(L.cardHelpers)

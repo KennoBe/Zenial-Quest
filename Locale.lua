@@ -86,6 +86,9 @@ NS.Labels = {
     pathQuests = tr("%d Quests", "%d quests"),
     offPathCount = tr("Nicht im Pfad (%d)", "Not in the path (%d)"),
     bringBack = tr("Zurückholen", "Take back"),
+    -- minimap path and tooltip lines
+    showMiniMap = tr("Pfad auf der Minikarte", "Path on the minimap"),
+    showTooltips = tr("Questzeilen in Tooltips", "Quest lines in tooltips"),
 }
 local L = NS.Labels
 

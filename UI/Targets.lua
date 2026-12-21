@@ -20,16 +20,16 @@ local L = {
 }
 local LB = NS.Labels
 
-local MAX_TARGETS, MAX_ITEMS, SCAN_STEPS = 3, 3, 8
+local MAX_TARGETS, MAX_ITEMS, SCAN_STEPS = 5, 3, 15   -- targets of the next steps in the same zone, not only one quest
 local MAX_DROPPERS = 3          -- creatures named for one collect objective
 local ITEM_SCAN_STEPS = 15      -- quests whose use item is offered: those of the next steps, not only the current one
-local TILE_H, TILE_GAP, TILE_MAX, TILE_MIN = 36, 4, 170, 100   -- target tiles side by side: height, gap, width limits
-local MODEL, EDGE_PAD, MORE_W, MORE_H = 30, 3, 30, 14                    -- portrait, inner space, the "+2" beside the tiles
-local ITEM_SIZE, ITEM_GAP = 36, 4
+local ROW_H, ROW_GAP, MORE_H = 24, 2, 14     -- target rows one under the other, the "+2" line under them
+local MODEL, EDGE_PAD, CHANCE_W, DIST_W = 22, 2, 36, 46   -- portrait, inner space, the two numbers at the right
+local SECTION_GAP, ITEM_SIZE, ITEM_GAP = 4, 30, 4
 local DIM_BELOW = 0.15          -- a creature that drops the item this rarely is shown dimmed
 local QUEST_CLASS = 12
--- first target star, second circle, third diamond
-local MARKS = {1, 2, 3}
+-- first target star, then circle, diamond, triangle, moon
+local MARKS = {1, 2, 3, 4, 5}
 
 local Strip = {}
 UI.ActionStrip = Strip
@@ -88,10 +88,12 @@ local function collectTargets()
         entry.mark = not talk and MARKS[#list] or nil
         entry.name = Tx.TargetName({"n", npc})
     end
+    local zone = steps[1] and steps[1].site and steps[1].site.zone
     for i = 1, math.min(#steps, SCAN_STEPS) do
         if #list >= MAX_TARGETS then break end
         local step = steps[i]
-        if step.kind == "O" then
+        local here = not (zone and step.site and step.site.zone and step.site.zone ~= zone)   -- the same zone only
+        if step.kind == "O" and here then
             local target = step.task and step.task.target
             local npc = npcOf(target)
             if npc then
@@ -365,28 +367,27 @@ local function setPortrait(b, entry)
     end
 end
 
--- One target tile: portrait, name, and under it drop chance and distance.
+-- One target row: portrait, name, drop chance, distance.
 local function newTarget()
     local b = CreateFrame("Button", nil, strip, "SecureActionButtonTemplate")
     -- both: the secure template acts on up or down depending on the ActionButtonUseKeyDown setting
     b:RegisterForClicks("AnyUp", "AnyDown")
-    b:SetHeight(TILE_H)
+    b:SetHeight(ROW_H)
     b.edge, b.fill = boxed(b, "line", "row", "BACKGROUND")
     b.edge:SetAllPoints(); inset(b.fill, b, 1)
     b.hover = b:CreateTexture(nil, "BORDER"); b.hover:SetAllPoints()
     Th.Tint(b.hover, "SetColorTexture", "hover", .09); b.hover:Hide()
-    b.icon = b:CreateTexture(nil, "ARTWORK"); b.icon:SetSize(MODEL - 8, MODEL - 8)
-    b.icon:SetPoint("LEFT", b, "LEFT", EDGE_PAD + 4, 0)
-    local x = EDGE_PAD + MODEL + 5
-    b.name = K.Text(b, "", "caption", "text")
-    b.name:SetHeight(14); b.name:SetJustifyH("LEFT"); b.name:SetWordWrap(false)
-    b.name:SetPoint("TOPLEFT", b, "TOPLEFT", x, -3); b.name:SetPoint("TOPRIGHT", b, "TOPRIGHT", -EDGE_PAD, -3)
-    b.chance = K.Text(b, "", "caption", "textSoft")
-    b.chance:SetHeight(14); b.chance:SetJustifyH("LEFT"); b.chance:SetWordWrap(false)
-    b.chance:SetPoint("TOPLEFT", b, "TOPLEFT", x, -19)
+    b.icon = b:CreateTexture(nil, "ARTWORK"); b.icon:SetSize(MODEL - 6, MODEL - 6)
+    b.icon:SetPoint("LEFT", b, "LEFT", EDGE_PAD + 3, 0)
     b.dist = K.Text(b, "", "caption", "dim")
-    b.dist:SetHeight(14); b.dist:SetJustifyH("RIGHT"); b.dist:SetWordWrap(false)
-    b.dist:SetPoint("TOPRIGHT", b, "TOPRIGHT", -EDGE_PAD - 1, -19)
+    b.dist:SetSize(DIST_W, 14); b.dist:SetJustifyH("RIGHT"); b.dist:SetWordWrap(false)
+    b.dist:SetPoint("RIGHT", b, "RIGHT", -6, 0)
+    b.chance = K.Text(b, "", "caption", "textSoft")
+    b.chance:SetSize(CHANCE_W, 14); b.chance:SetJustifyH("RIGHT"); b.chance:SetWordWrap(false)
+    b.chance:SetPoint("RIGHT", b.dist, "LEFT", -4, 0)
+    b.name = K.Text(b, "", "body", "text")
+    b.name:SetHeight(14); b.name:SetJustifyH("LEFT"); b.name:SetWordWrap(false)
+    b.name:SetPoint("LEFT", b, "LEFT", EDGE_PAD + MODEL + 6, 0)
     hoverScripts(b)
     return b
 end
@@ -439,6 +440,7 @@ local function fillTarget(b, entry)
     local chance = entry.yield and math.floor(entry.yield * 100 + 0.5)
     b.chance:SetText(chance and string.format(LB.chance, chance) or "")
     b.chance:SetShown(chance ~= nil)
+    b.name:SetPoint("RIGHT", chance and b.chance or b.dist, "LEFT", -4, 0)
     b.name:SetText(entry.name)
     b.dimmed = entry.yield ~= nil and entry.yield < DIM_BELOW
     Th.Tint(b.name, "SetTextColor", b.dimmed and "dim" or "text")
@@ -498,44 +500,28 @@ local function apply()
     local windowShown = window.IsShown and window:IsShown()
     if (#targets == 0 and #list == 0) or not windowShown then hideAll(); return end
 
-    -- one line: the target tiles, "+2" when droppers did not fit, the item squares at the right; the items get a line
-    -- of their own when the tiles would get too narrow
-    placedAt.left = nil                                      -- place first: the tiles share the strip's width
-    Strip.Place()
-    local width = strip:GetWidth() or 300
-    local more = showTargets and wanted.more or {}
-    local moreW = (#targets > 0 and #more > 0) and (MORE_W + TILE_GAP) or 0
-    local itemsW = #list > 0 and (#list * (ITEM_SIZE + ITEM_GAP)) or 0
-    local nt = #targets
-    local function tileWidth(reserved)
-        if nt == 0 then return 0 end
-        return math.floor((width - reserved - moreW - (nt - 1) * TILE_GAP) / nt)
-    end
-    local tileW = tileWidth(itemsW)
-    local itemsBelow = nt > 0 and #list > 0 and tileW < TILE_MIN
-    if itemsBelow then tileW = tileWidth(0) end
-    tileW = math.min(TILE_MAX, tileW)
-    local x = 0
+    -- the target rows one under the other, "+2" under them when droppers did not fit, then a line of item squares
+    local y = 0
     for i, entry in ipairs(targets) do
         local b = targetButtons[i] or newTarget(); targetButtons[i] = b
         fillTarget(b, entry)
-        b:ClearAllPoints(); b:SetWidth(tileW)
-        b:SetPoint("TOPLEFT", strip, "TOPLEFT", x, 0)
+        b:ClearAllPoints()
+        b:SetPoint("TOPLEFT", strip, "TOPLEFT", 0, -y); b:SetPoint("TOPRIGHT", strip, "TOPRIGHT", 0, -y)
         b:Show()
-        x = x + tileW + TILE_GAP
+        y = y + ROW_H + (i < #targets and ROW_GAP or 0)
     end
     for i = #targets + 1, #targetButtons do targetButtons[i]:Hide() end
-    if moreW > 0 then
+    local more = showTargets and wanted.more or {}
+    if #targets > 0 and #more > 0 then
         strip.more.text:SetText(string.format(LB.moreTargets, #more))
-        strip.more:ClearAllPoints(); strip.more:SetPoint("TOPLEFT", strip, "TOPLEFT", x, -(TILE_H - MORE_H) / 2)
+        strip.more:ClearAllPoints(); strip.more:SetPoint("TOPLEFT", strip, "TOPLEFT", 0, -(y + 1))
         strip.more:Show()
+        y = y + 1 + MORE_H
     else
         strip.more:Hide()
     end
-    local y = nt > 0 and TILE_H or 0
     if #list > 0 then
-        local top = 0
-        if itemsBelow then top = y + TILE_GAP; y = top + ITEM_SIZE else y = math.max(y, ITEM_SIZE) end
+        if y > 0 then y = y + SECTION_GAP end
         for i, it in ipairs(list) do
             local b = itemButtons[i] or newItem(); itemButtons[i] = b
             b.itemId, b.step, b.targetName, b.entry = it.id, nil, nil, nil
@@ -543,14 +529,10 @@ local function apply()
             b:SetAttribute("item", "item:" .. it.id)
             if it.icon then b.icon:SetTexture(it.icon); b.icon:SetVertexColor(1, 1, 1) end
             updateItemButton(b)
-            b:ClearAllPoints()
-            if itemsBelow or nt == 0 then
-                b:SetPoint("TOPLEFT", strip, "TOPLEFT", (i - 1) * (ITEM_SIZE + ITEM_GAP), -top)
-            else
-                b:SetPoint("TOPRIGHT", strip, "TOPRIGHT", -(#list - i) * (ITEM_SIZE + ITEM_GAP), 0)
-            end
+            b:ClearAllPoints(); b:SetPoint("TOPLEFT", strip, "TOPLEFT", (i - 1) * (ITEM_SIZE + ITEM_GAP), -y)
             b:Show()
         end
+        y = y + ITEM_SIZE
     end
     for i = #list + 1, #itemButtons do itemButtons[i]:Hide() end
     strip:SetHeight(y)
@@ -567,7 +549,7 @@ local function build()
     strip:Hide()
     -- "+2 more": the names in the tooltip (a plain frame, no secure part)
     strip.more = CreateFrame("Frame", nil, strip)
-    strip.more:SetSize(MORE_W, MORE_H)
+    strip.more:SetSize(120, MORE_H)
     strip.more:EnableMouse(true)
     strip.more.text = K.Text(strip.more, "", "caption", "dim")
     strip.more.text:SetAllPoints(); strip.more.text:SetJustifyH("LEFT"); strip.more.text:SetWordWrap(false)

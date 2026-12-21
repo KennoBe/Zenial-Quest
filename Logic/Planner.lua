@@ -5,7 +5,9 @@ local _, NS = ...
 -- Use:  local planner = NS.Planner.New(world, {startLevel = 1, seed = 1, yield = coroutine.yield})
 --       local seq = planner:Build()                      -- list of task ids (world.tasks index, 1-based)
 --       seq = planner:Improve(seq, 8)                    -- passes, stops early when a pass gains less than 5 s
---       seq = planner:Prune(seq, 1.2)                    -- mode "schnell": drops quests slower than grinding
+--       seq = planner:Prune(seq, 1.2)                    -- mode "schnell": drops quests slower than grinding (old; the
+--                                                        -- offline tools use Select, nothing in the game calls either)
+--       seq = planner:Select(seq, 19.0)                  -- mode "schnell", offline: quests are optional, goal = time to level 19
 --       local secs, level, xp, grind = planner:Simulate(seq, nil, trace, chosen)
 -- The route is an array of task ids. Simulate walks it with the character model and returns seconds, level as a
 -- float (level + progress), total XP and grind seconds. trace (optional array) receives one table per event with the
@@ -769,7 +771,42 @@ function Planner:Simulate(seq, limit, trace, chosen, wantState)
     return t, level + xp / (xpNeed[level] or 1e12), totalXp, grind, state
 end
 
+-- Seconds of killing at the character's level to get from (level, xp) to the fractional level `target` (0 when already
+-- there: no credit for going beyond).
+function Planner:GrindToLevel(level, xp, target)
+    local whole = floor(target)
+    local secs = 0.0
+    if level < whole then
+        secs = self:GrindSecs(level, xp, whole)
+        level, xp = whole, 0.0
+    end
+    if level == whole then
+        local need = (target - whole) * (self.xpNeed[whole] or 1e12) - xp
+        if need > 0 then
+            secs = secs + need / (mobXp(level, level) / (fightSecs(level, level) + 8.0))
+        end
+    end
+    return secs
+end
+
+-- Time to the level `target` (fractional): the simulation of the route plus the kills for levels from where it ends
+-- up to the target. Going beyond the target gives nothing back. limit as in Simulate (the cost is at least the
+-- simulation time, so a route that exceeds it is over the limit anyway).
+function Planner:LevelCost(seq, target, limit)
+    local t, lf = self:Simulate(seq, limit)
+    if limit ~= nil and t > limit then return t end
+    local level = floor(lf + 1e-9)
+    local xp = max(0.0, (lf - level) * (self.xpNeed[level] or 1e12))
+    return t + self:GrindToLevel(level, xp, target)
+end
+
+-- With a target level (SetTarget) Cost is the time to that level, without it the time to finish every task.
+function Planner:SetTarget(level)
+    self.targetLevel = level
+end
+
 function Planner:Cost(seq, limit)
+    if self.targetLevel then return self:LevelCost(seq, self.targetLevel, limit) end
     return (self:Simulate(seq, limit))
 end
 
@@ -1092,4 +1129,146 @@ function Planner:Prune(seq, factor, log)
         end
     end
     return seq, dropped
+end
+
+-- ------------------------------------------------------------------ optional quests
+-- Groups of quests that lie close together: the quests of one quest giver and the quests whose first site is within
+-- `radius` of the first site of a quest. Each group is closed over Dependents. Returns a list of quest id sets.
+function Planner:_groups(qids, radii)
+    local anchor, giver = {}, {}
+    for _, qid in ipairs(qids) do
+        local q = self.w.quests[qid]
+        for _, task in ipairs({q.accept, q.turnin}) do
+            if not anchor[qid] and #task.sites > 0 then anchor[qid] = task.sites[1] end
+        end
+        if #q.accept.sites > 0 then
+            local k = q.accept.sites[1]
+            giver[k] = giver[k] or {}
+            giver[k][#giver[k] + 1] = qid
+        end
+    end
+    local out, seen = {}, {}
+    local function add(list)
+        local set = {}
+        for _, qid in ipairs(list) do
+            for d in pairs(self:Dependents(qid)) do set[d] = true end
+        end
+        local key = table.concat(sortedKeys(set), ",")
+        if not seen[key] then
+            seen[key] = true
+            out[#out + 1] = set
+        end
+    end
+    for _, qid in ipairs(qids) do add({qid}) end
+    for _, k in ipairs(sortedKeys(giver)) do
+        if #giver[k] > 1 then add(giver[k]) end
+    end
+    for _, radius in ipairs(radii) do
+        for _, qid in ipairs(qids) do
+            local a = anchor[qid]
+            if a then
+                local list = {}
+                for _, other in ipairs(qids) do
+                    local b = anchor[other]
+                    if b and hypot(self.sx[a] - self.sx[b], self.sy[a] - self.sy[b]) <= radius then
+                        list[#list + 1] = other
+                    end
+                end
+                if #list > 1 then add(list) end
+            end
+        end
+    end
+    return out
+end
+
+-- Mode "schnell": quests are optional. Searches the set of quests that reaches the level `target` (fractional)
+-- fastest, the cost being LevelCost (kills for levels at the end included). Moves: drop one quest or a group of
+-- quests that lie close together (each with everything that depends on it), put dropped quests back where they fit
+-- best, and Improve of the new route; a move counts only when the cost gets lower. While it runs Cost is the time
+-- to the target. opts: rounds (default 3), passes (Improve passes per round, default 2), radii (yards, default
+-- {150, 400}), log. Returns the route, its cost and the list of dropped quest ids.
+function Planner:Select(seq, target, opts)
+    opts = opts or {}
+    local rounds, passes, radii, log = opts.rounds or 3, opts.passes or 2, opts.radii or {150.0, 400.0}, opts.log
+    local old = self.targetLevel
+    self.targetLevel = target
+    local best = self:LevelCost(seq, target)
+    local units = {}                                         -- dropped: list of {quests = set, tasks = {task ids}}
+    local function present(route)
+        local set = {}
+        for _, tid in ipairs(route) do set[self.tasks[tid].quest.id] = true end
+        return set
+    end
+    for round = 1, rounds do
+        local start = best
+        local groups = self:_groups(sortedKeys(present(seq)), radii)
+        while true do                                        -- drop: the best move first, until none gains
+            local inSeq = present(seq)
+            local bestTrial, bestCost, bestSet
+            for _, set in ipairs(groups) do
+                local hit = false
+                for qid in pairs(set) do
+                    if inSeq[qid] then hit = true break end
+                end
+                if hit then
+                    local trial = {}
+                    for _, tid in ipairs(seq) do
+                        if not set[self.tasks[tid].quest.id] then trial[#trial + 1] = tid end
+                    end
+                    local c = self:LevelCost(trial, target, bestCost or best)
+                    if c < (bestCost or best) - 1.0 then bestTrial, bestCost, bestSet = trial, c, set end
+                end
+            end
+            if not bestTrial then break end
+            local unit = {quests = {}, tasks = {}}
+            for _, tid in ipairs(seq) do
+                local qid = self.tasks[tid].quest.id
+                if bestSet[qid] then
+                    unit.tasks[#unit.tasks + 1] = tid
+                    unit.quests[qid] = true
+                end
+            end
+            units[#units + 1] = unit
+            if log then
+                log(string.format("  gestrichen: %d Quests, %s -> %s", #sortedKeys(unit.quests), fmtTime(best), fmtTime(bestCost)))
+            end
+            seq, best = bestTrial, bestCost
+            groups = self:_groups(sortedKeys(present(seq)), radii)
+        end
+        local k = #units                                     -- put back: newest first
+        while k >= 1 do
+            local unit = units[k]
+            local inSeq = present(seq)
+            local ok = true
+            for _, tid in ipairs(unit.tasks) do
+                for _, p in ipairs(self.tasks[tid].preds) do
+                    local pq = self.tasks[p].quest.id
+                    if not inSeq[pq] and not unit.quests[pq] then ok = false end
+                end
+            end
+            if ok then
+                local chain = {}
+                for i, tid in ipairs(unit.tasks) do chain[i] = self.tasks[tid] end
+                local trial = self:_insertChain(seq, chain)
+                local c = self:LevelCost(trial, target)
+                if c < best - 1.0 then
+                    seq, best = trial, c
+                    table.remove(units, k)
+                    if log then log(string.format("  zurück: %d Quests, %s", #sortedKeys(unit.quests), fmtTime(best))) end
+                end
+            end
+            k = k - 1
+        end
+        seq = self:Improve(seq, passes)
+        best = self:LevelCost(seq, target)
+        if log then log(string.format("  Runde %d: %s", round, fmtTime(best))) end
+        if start - best < 5.0 then break end
+    end
+    self.targetLevel = old
+    local dropped = {}
+    for _, unit in ipairs(units) do
+        for qid in pairs(unit.quests) do dropped[#dropped + 1] = qid end
+    end
+    table.sort(dropped)
+    return seq, best, dropped
 end

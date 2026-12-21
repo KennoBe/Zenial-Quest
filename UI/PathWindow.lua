@@ -218,10 +218,10 @@ local function fill(row, item, width)
         local off = item.off
         row.qid = off.quest
         put(row.title, row, 12, 4, BUTTON_W + 20)
-        row.title:SetText(Tx.QuestName(off.quest))
+        row.title:SetText(off.quest and Tx.QuestName(off.quest) or string.format(L.grind, off.arg))
         put(row.detail, row, 12, 20, 12)
         row.detail:SetText(Tx.ReasonText(off))
-        if off.code == "skipped" or off.code == "skipStep" then
+        if off.code == "skipped" or off.code == "skipStep" or off.code == "skipGrind" then
             row.button:SetText(L.bringBack); row.button:SetWidth(BUTTON_W); row.button:Show()
             row.action = function() Q.Unskip(off.key or off.quest) end
         end

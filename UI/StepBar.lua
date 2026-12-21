@@ -499,7 +499,7 @@ local function build()
         if step then Q.SkipStep(step.key) end
     end, L.skipStep)
     frame.path = K.IconButton(frame, "quests", 22, function() UI.TogglePath() end, L.openPath)
-    frame.close = K.IconButton(frame, "close", 22, function() UI.SetStepBarShown(false) end, L.hideStepBar)
+    frame.close = K.IconButton(frame, "close", 22, function() UI.CloseStepBar() end, L.hideStepBar)
     frame.close:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -6, -4)
     frame.path:SetPoint("RIGHT", frame.close, "LEFT", -2, 0)
     frame.skip:SetPoint("RIGHT", frame.path, "LEFT", -2, 0)
@@ -893,14 +893,6 @@ end
 
 local STATUS_TEXT = {planning = "planning", loading = "planning", nodata = "nodata", nostart = "nostart", toohigh = "toohigh", error = "error"}
 
--- Shows or hides the step window (and with it the action strip); the same switch as in the settings.
-function UI.SetStepBarShown(shown)
-    if not Q.db then return end
-    Q.db.ui.stepBarShown = shown and true or false
-    UI.RefreshStepBar()
-    if UI.ActionStrip and UI.ActionStrip.Refresh then pcall(UI.ActionStrip.Refresh) end
-end
-
 -- Instances: the window is out of the way there (setting, on), unless the path itself leads into dungeons or the player
 -- asked for it with the minimap icon. The wish ends with the next loading screen.
 local shownInside = false
@@ -911,6 +903,23 @@ local function outOfPlace()
     return not (kind == "party" and Q.Option("dungeons") == true)
 end
 local function hiddenByInstance() return not shownInside and outOfPlace() end
+
+-- Shows or hides the step window (and with it the action strip); the same switch as in the settings.
+function UI.SetStepBarShown(shown)
+    if not Q.db then return end
+    Q.db.ui.stepBarShown = shown and true or false
+    if shown and outOfPlace() then shownInside = true end    -- switched on inside: the player wants to see it there
+    UI.RefreshStepBar()
+    if UI.ActionStrip and UI.ActionStrip.Refresh then pcall(UI.ActionStrip.Refresh) end
+end
+
+-- The X of the window: in an instance it only ends the wish to see it there, the setting stays.
+function UI.CloseStepBar()
+    if not Q.db then return end
+    if not outOfPlace() then return UI.SetStepBarShown(false) end
+    shownInside = false
+    UI.RefreshStepBar()
+end
 
 function UI.ToggleStepBar()
     if not Q.db then return end

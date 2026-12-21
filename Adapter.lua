@@ -155,6 +155,7 @@ function A.HearthIn()
     local count = call(api(C_Item, "GetItemCount"), HEARTHSTONE) or call(_G.GetItemCount, HEARTHSTONE)
     if not num(count) or count < 1 then return nil end
     local start, duration = call(api(C_Container, "GetItemCooldown"), HEARTHSTONE)
+    if secret(start) or secret(duration) then return nil end
     if start == nil then start, duration = call(_G.GetItemCooldown, HEARTHSTONE) end
     if not num(start) or not num(duration) or duration <= 1.5 then return 0 end      -- 1.5 s: the global cooldown
     return math.max(0, start + duration - A.Now())

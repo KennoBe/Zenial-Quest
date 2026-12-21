@@ -143,12 +143,13 @@ local function planSection(state, p, data, closed)
     return route, tag
 end
 
--- Quests that will not come: they keep no section open. Those of the route shown and of the sections found empty.
+-- Quests that will not come: they keep no section open. The left-out ones and those of the sections found empty. Plan and
+-- update must ask with the same set, else they choose different sections and every event plans anew.
 local empty = {}
-local function closedQuests(route)
+local function closedQuests()
     local out = {}
     for qid in pairs(empty) do out[qid] = true end
-    for qid in pairs(route and route:Closed() or Q.char.skipQuests) do out[qid] = true end
+    for qid in pairs(Q.char.skipQuests) do out[qid] = true end
     return out
 end
 
@@ -165,10 +166,15 @@ local function planJob()
         if not found then break end
         route, tag = found, foundTag
         if #route.steps > 0 then break end
-        -- open quests, but none of them can come (left out, struck by the world): on to the next section
-        for _, key in ipairs(route.section.steps or {}) do
-            local qid = NS.Route.ParseKey(key)
-            if qid then empty[qid] = true end
+        if string.find(route.section.key, "@", 1, true) then
+            Q.char.section = string.gsub(route.section.key, "@%d+$", "")
+            Q.char.pinnedSection = nil              -- the one zone chosen is done: the block goes on with its others
+        else
+            -- open quests, but none of them can come (left out, struck by the world): on to the next section
+            for _, key in ipairs(route.section.steps or {}) do
+                local qid = NS.Route.ParseKey(key)
+                if qid then empty[qid] = true end
+            end
         end
     end
     if not route then
@@ -190,11 +196,14 @@ local function updateJob()
     local state, p = readState(turnedIn)
     -- another start path or zone block fits now (level up, the block is done, another zone): plan anew
     local section = NS.Route.FindSection({faction = p.faction, race = p.race, goal = Q.db.settings.goal, state = state,
-        current = Q.route.section and Q.route.section.key, pinned = Q.char.pinnedSection, closed = closedQuests(Q.route)})
-    if not section or not Q.route.section or section.key ~= Q.route.section.key then return planJob() end
+        current = Q.route.section and Q.route.section.key, pinned = Q.char.pinnedSection, closed = closedQuests()})
+    -- after an empty plan "no section" is no news: only another section or a step (a quest in the log) is
+    if not (Q.emptyPlan and not section)
+        and (not section or not Q.route.section or section.key ~= Q.route.section.key) then return planJob() end
     learnCounts(NS.Data[p.faction], state.log)
     Q.route:Update(state)
     if #Q.route.steps == 0 and not Q.emptyPlan then return planJob() end
+    if #Q.route.steps > 0 then Q.emptyPlan = false end
     Q.char.order = Q.route:Keys()
     notify("update")
     if Q.route.rebuild then want("plan") end
@@ -283,7 +292,7 @@ function Q.SectionChoices()
     local state, p = readState(turnedIn)
     if not p.faction then return {} end
     return NS.Route.SectionChoices({faction = p.faction, race = p.race, goal = Q.db.settings.goal, state = state,
-        current = Q.char.section, pinned = Q.char.pinnedSection, closed = closedQuests(Q.route)})
+        current = Q.char.section, pinned = Q.char.pinnedSection, closed = closedQuests()})
 end
 function Q.PinnedSection() return Q.char and Q.char.pinnedSection end
 function Q.PinSection(key)

@@ -137,6 +137,7 @@ local REASONS = {
     needs = tr("braucht die ausgelassene Quest %s", "needs the left-out quest %s"),
     failed = tr("fehlgeschlagen: abbrechen und neu annehmen", "failed: abandon and accept it again"),
     skipStep = tr("Schritt ausgelassen: %s", "step left out: %s"),
+    skipGrind = tr("ausgelassen", "left out"),
 }
 
 local T = {}
@@ -295,6 +296,7 @@ end
 function T.ReasonText(off)
     local text = REASONS[off.code] or off.code
     if off.code == "level" then return string.format(text, off.arg or 0) end
+    if off.code == "skipGrind" then return text end
     if off.code == "skipStep" then return string.format(text, T.StepTitle({kind = off.task.kind, quest = off.quest, task = off.task})) end
     if off.code == "needs" or off.code == "prereq" or off.code == "parent" or off.code == "excl" then
         return string.format(text, off.arg and T.QuestName(off.arg) or "?")

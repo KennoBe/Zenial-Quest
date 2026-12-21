@@ -401,6 +401,7 @@ local function newTarget()
     b.dist = K.Text(b, "", "caption", "dim")
     b.dist:SetSize(DIST_W, 14); b.dist:SetJustifyH("RIGHT"); b.dist:SetWordWrap(false)
     b.dist:SetPoint("RIGHT", b, "RIGHT", -6, 0)
+    b:HookScript("OnHide", function(self) self.portraitOf = nil end)     -- the client may drop a hidden model: load it anew
     b.chance = K.Text(b, "", "caption", "textSoft")
     b.chance:SetSize(CHANCE_W, 14); b.chance:SetJustifyH("RIGHT"); b.chance:SetWordWrap(false)
     b.chance:SetPoint("RIGHT", b.dist, "LEFT", -4, 0)
@@ -433,6 +434,7 @@ end
 local function itemCooldown(id)
     local cont = C_Container
     local start, duration = call(cont and cont.GetItemCooldown, id)
+    if A.Secret(start) or A.Secret(duration) then return start, duration end
     if start == nil then start, duration = call(GetItemCooldown, id) end
     return start, duration
 end

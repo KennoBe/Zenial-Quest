@@ -28,7 +28,7 @@ local _, NS = ...
 -- offPath[i] = {quest = id, code, arg}: quests of the region that are not in the path, and quests in the log outside
 --              it. Codes: the world's (see World.lua) plus "slow" (dropped by goal schnell, start path), "skipped"
 --              (the player left it out), "skipStep" (only the step `key` is left out), "needs" (its prerequisite
---              arg was left out), "failed" (in the log, but failed), "region" (in the log, but outside the region of the path).
+--              arg was left out), "skipGrind" (kills until level arg left out, no quest), "failed" (in the log, but failed), "region" (in the log, but outside the region of the path).
 local R = {}
 NS.Route = R
 
@@ -292,7 +292,7 @@ function Route:_blocked()
     local blocked = {}
     if not next(skip) then return blocked end
     local function gone(p)
-        if not world.quests[p] or log[p] then return nil end
+        if not world.quests[p] or log[p] or (self.state.completed or {})[p] then return nil end
         return (skip[p] and p) or blocked[p]
     end
     local again = true
@@ -317,18 +317,6 @@ function Route:_blocked()
         end
     end
     return blocked
-end
-
--- Quests of the section that will never come as steps: left out, blocked, struck by the world. For FindSection.
-function Route:Closed()
-    local out = {}
-    for qid in pairs(self.input.skipQuests or {}) do out[qid] = true end
-    for qid in pairs(self.blocked or {}) do out[qid] = true end
-    for _, key in ipairs(self.section and self.section.steps or {}) do
-        local qid = parseKey(key)
-        if qid and not self.world.quests[qid] then out[qid] = true end
-    end
-    return out
 end
 
 -- Task ids of a list of step keys, without unknown, duplicate or finished ones.
@@ -505,7 +493,8 @@ function Route:Update(state)
     for qid in pairs(state.completed or {}) do
         if not old[qid] then
             local quest = self.world.quests[qid]
-            if not quest or (quest.excl and #quest.excl > 0) then self.rebuild = true end
+            -- one the player had left out and did all the same: its follow-ups come back
+            if not quest or (quest.excl and #quest.excl > 0) or (self.input.skipQuests or {})[qid] then self.rebuild = true end
         end
     end
     local unknown = false
@@ -552,17 +541,22 @@ end
 -- Ends an improvement early: the best order so far, by the same rule. True when the order changed.
 function Route:TakeBetter()
     if not self.better then return false end
+    if self.better == self.seq then                         -- taken over already, but the steps were not finished
+        self:_describe()
+        self.better = nil
+        return true
+    end
     return self:_take(self.better, self.planner:Cost(self.seq))
 end
 
 function Route:_take(better, before)
-    local planner = self.planner
-    self.better = nil
-    if planner:Cost(better) <= before - R.SWITCH_SAVING then
-        self.seq = better
+    if self.planner:Cost(better) <= before - R.SWITCH_SAVING then
+        self.seq, self.better = better, better
         self:_describe()
+        self.better = nil
         return true
     end
+    self.better = nil
     return false
 end
 
@@ -680,6 +674,10 @@ function Route:_describe()
         local qid, kind, obj = parseKey(key)
         local task = qid and not skipQ[qid] and world:FindTask(qid, kind, obj)
         if task and not self.done[task.id] then left[#left + 1] = {quest = qid, code = "skipStep", key = key, task = task} end
+    end
+    for key in pairs(self.input.skipSteps or {}) do
+        local to = tonumber(string.match(key, "^grind:(%d+)$"))
+        if to and to > (self.state.level or 1) then left[#left + 1] = {code = "skipGrind", key = key, arg = to} end
     end
     table.sort(left, function(a, b) return a.key < b.key end)
     for _, entry in ipairs(left) do off[#off + 1] = entry end

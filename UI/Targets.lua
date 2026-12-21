@@ -18,6 +18,7 @@ local L = {
 
 local MAX_TARGETS, MAX_ITEMS, SCAN_STEPS = 3, 3, 8
 local MAX_DROPPERS = 2          -- creatures named for one collect objective
+local ITEM_SCAN_STEPS = 15      -- quests whose use item is offered: those of the next steps, not only the current one
 local PAD, GAP, HEIGHT = 4, 4, 58
 local TARGET_W, ITEM_W, ICON = 64, 40, 36
 local QUEST_CLASS = 12
@@ -109,19 +110,46 @@ local function stepItems()
     return ids
 end
 
+-- The use item the game names for each quest of the first steps that is in the log (the quest log's special item,
+-- the one Blizzard's tracker shows a button for): {[itemID] = true}.
+local function logItems()
+    local ids = {}
+    local logIndexOf = C_QuestLog and C_QuestLog.GetLogIndexForQuestID
+    local steps, seen = Q.Steps(), {}
+    for i = 1, math.min(#steps, ITEM_SCAN_STEPS) do
+        local qid = steps[i].quest
+        if qid and qid > 0 and not seen[qid] then
+            seen[qid] = true
+            local index = call(logIndexOf, qid)
+            if type(index) == "number" and index > 0 then
+                local link = call(GetQuestLogSpecialItemInfo, index)
+                local id = type(link) == "string" and tonumber(link:match("item:(%d+)"))
+                if id then ids[id] = true end
+            end
+        end
+    end
+    return ids
+end
+
+-- Item ids in the bags, each once; quest[id] = true when the game marks the item as a quest item.
 local function bagItemIds()
-    local ids, seen = {}, {}
+    local ids, seen, quest = {}, {}, {}
     local cont = C_Container
     local slotsOf = cont and cont.GetContainerNumSlots or GetContainerNumSlots
     local idOf = cont and cont.GetContainerItemID or GetContainerItemID
+    local questOf = cont and cont.GetContainerItemQuestInfo
     for bag = 0, 4 do
         local slots = call(slotsOf, bag) or 0
         for slot = 1, slots do
             local id = call(idOf, bag, slot)
-            if id and not seen[id] then seen[id] = true; ids[#ids + 1] = id end
+            if id and not seen[id] then
+                seen[id] = true; ids[#ids + 1] = id
+                local info = call(questOf, bag, slot)
+                if type(info) == "table" and info.isQuestItem == true then quest[id] = true end
+            end
         end
     end
-    return ids
+    return ids, quest
 end
 
 local function itemIcon(id)
@@ -130,12 +158,20 @@ end
 
 local function collectItems()
     local list = {}
-    local named = stepItems()
-    for _, id in ipairs(bagItemIds()) do
+    local named, fromLog = stepItems(), logItems()
+    local ids, questItem = bagItemIds()
+    -- the quest's own use item first, then the other usable quest items
+    table.sort(ids, function(a, b)
+        if (fromLog[a] or false) ~= (fromLog[b] or false) then return fromLog[a] == true end
+        return a < b
+    end)
+    for _, id in ipairs(ids) do
         if #list >= MAX_ITEMS then break end
         if call(GetItemSpell, id) then
             local classID = select(6, call(GetItemInfoInstant, id))
-            if classID == QUEST_CLASS or named[id] then list[#list + 1] = {id = id, icon = itemIcon(id)} end
+            if fromLog[id] or named[id] or questItem[id] or classID == QUEST_CLASS then
+                list[#list + 1] = {id = id, icon = itemIcon(id)}
+            end
         end
     end
     return list

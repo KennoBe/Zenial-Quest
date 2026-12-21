@@ -237,9 +237,10 @@ end
 local function draggable(widget, frame)
     widget:RegisterForDrag("LeftButton")
     widget:SetScript("OnDragStart", function()
-        if not A.Combat() then frame:StartMoving() end          -- the action strip cannot follow in combat
+        if not A.Combat() then frame:StartMoving(); frame.moving = true end   -- the action strip cannot follow in combat
     end)
     widget:SetScript("OnDragStop", function()
+        frame.moving = nil
         frame:StopMovingOrSizing(); savePosition(frame); placeStrip()
     end)
 end
@@ -428,7 +429,8 @@ local function build()
     grip:SetScript("OnMouseUp", function() finishSizing(frame) end)
 
     local since = 0
-    frame:SetScript("OnUpdate", function(_, elapsed)
+    frame:SetScript("OnUpdate", function(self, elapsed)
+        if self.moving then placeStrip() end                 -- the action strip follows the window while it is dragged
         since = since + elapsed
         if since < TICK then return end
         since = 0

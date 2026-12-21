@@ -14,6 +14,7 @@ local HEIGHT_MIN, HEIGHT_MAX = 160, 700
 local DEFAULT_ROWS, MAX_ROWS = 4, 12     -- next steps without a saved height / at most
 local HEADER_H, ROW_H, LINE_H, EVENT_H = 28, 36, 18, 14
 local CARD_X, CARD_Y = 8, 4              -- margin of the current-step card inside the window
+local BOTTOM, GRIP_SIZE = 14, 12         -- room under the last line: the resize grip sits in it, never on the content
 local TEXT_L, TEXT_R = 13, 10            -- card texts: left (border, stripe, padding) and right edge
 local COUNT_W, BAR_W = 34, 48            -- objective counter and bar at the right of a line
 local MAX_OBJECTIVES, MAX_EVENTS = 6, 2
@@ -415,7 +416,7 @@ local function build()
     -- grip bottom right: drag to change the size (not in combat: the action strip cannot follow)
     local grip = CreateFrame("Button", nil, frame)
     frame.grip = grip
-    grip:SetSize(16, 16)
+    grip:SetSize(GRIP_SIZE, GRIP_SIZE)
     grip:SetPoint("BOTTOMRIGHT", frame, "BOTTOMRIGHT", -2, 2)
     if frame.GetFrameLevel and grip.SetFrameLevel then grip:SetFrameLevel(frame:GetFrameLevel() + 10) end
     grip.tex = grip:CreateTexture(nil, "OVERLAY"); grip.tex:SetAllPoints()
@@ -625,7 +626,7 @@ local function showStatus(frame, message)
     frame.waypoint:Hide(); frame.skip:Hide()
     cur:SetWidth(frame.sizing and frame:GetWidth() or windowWidth())
     cur:SetHeight(24)
-    if not frame.sizing then frame:SetHeight(headOf(frame) + 24 + 8) end
+    if not frame.sizing then frame:SetHeight(headOf(frame) + 24 + BOTTOM) end
 end
 
 local STATUS_TEXT = {planning = "planning", loading = "planning", nodata = "nodata", nostart = "nostart", toohigh = "toohigh", error = "error"}
@@ -695,7 +696,7 @@ function UI.RefreshStepBar()
     local maxHeight = frame.sizing and frame:GetHeight() or cfg().h
     local fit = DEFAULT_ROWS
     if type(maxHeight) == "number" then
-        fit = clamp(math.floor((maxHeight - (head + blockHeight + 4) - 8) / ROW_H), 0, MAX_ROWS)
+        fit = clamp(math.floor((maxHeight - (head + blockHeight + 4) - BOTTOM) / ROW_H), 0, MAX_ROWS)
     end
     local offset = math.max(0, math.min(frame.offset or 0, total - 1 - math.max(1, fit)))
     frame.offset = offset
@@ -719,7 +720,7 @@ function UI.RefreshStepBar()
         end
     end
     if not frame.sizing then
-        frame:SetHeight(head + blockHeight + (count > 0 and 4 + count * ROW_H or 0) + 8)
+        frame:SetHeight(head + blockHeight + (count > 0 and 4 + count * ROW_H or 0) + BOTTOM)
     end
     frame.laying = nil
     UI.UpdateStepBarArrow()

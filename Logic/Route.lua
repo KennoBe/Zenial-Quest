@@ -110,7 +110,11 @@ function R.FindSection(input)
     if not chain then return nil end
     local zone = dataZone(NS.Data and NS.Data[input.faction], st.mapID)
     local best, bestScore
-    for i, b in ipairs(chain) do
+    -- the player's own choice (step window header) holds while the block fits the level and has open quests
+    local pinned = type(input.pinned) == "string" and tonumber(input.pinned:match("^" .. goal .. "(%d+)$"))
+    local pb = pinned and chain[pinned]
+    if pb and pb.from <= level + 3 and pb.to > level - 3 and hasOpen(pb.steps, completed) then best = pinned end
+    for i, b in ipairs(best and {} or chain) do
         if b.from <= level + 1 and b.to > level - 3 and hasOpen(b.steps, completed) then
             if input.current == goal .. i then best = i; break end
             local score = (contains(b.zones, zone) and 0 or 10) + ((level >= b.from and level < b.to) and 0 or 5) + i / 100
@@ -126,6 +130,25 @@ function R.FindSection(input)
     local b = chain[best]
     return {key = goal .. best, kind = "block", zones = b.zones, lo = b.lo, hi = b.hi, from = b.from, to = b.to,
         steps = b.steps, fastSteps = goal == "schnell" and b.steps or nil}
+end
+
+-- Zone blocks the player may choose now (the same goal, levels within reach, quests open), in chain order:
+-- list of {key, zones, from, to}. Empty while the start path runs.
+function R.SectionChoices(input)
+    local st = input.state or {}
+    local level, completed = st.level or 1, st.completed or {}
+    local goal = input.goal == "komplett" and "komplett" or "schnell"
+    local list = {}
+    local current = R.FindSection(input)
+    if not current or current.kind ~= "block" then return list end
+    local set = NS.Blocks and NS.Blocks[input.faction]
+    local chain = set and set.goals and (set.goals[goal] or set.goals.schnell) or {}
+    for i, b in ipairs(chain) do
+        if b.from <= level + 3 and b.to > level - 3 and hasOpen(b.steps, completed) then
+            list[#list + 1] = {key = goal .. i, zones = b.zones, from = b.from, to = b.to}
+        end
+    end
+    return list
 end
 
 function R.New(input)

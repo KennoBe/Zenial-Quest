@@ -103,7 +103,11 @@ local function planJob()
     local data = p.faction and NS.Data and NS.Data[p.faction]
     if not data then setStatus("nodata"); return end
     local s = Q.db.settings
-    local section = NS.Route.FindSection({faction = p.faction, race = p.race, goal = s.goal, state = state})
+    local section = NS.Route.FindSection({faction = p.faction, race = p.race, goal = s.goal, state = state,
+        pinned = Q.char.pinnedSection})
+    if section and Q.char.pinnedSection and section.key ~= Q.char.pinnedSection then
+        Q.char.pinnedSection = nil                  -- the chosen block is done or no longer fits the level
+    end
     if not section then
         Q.route = nil
         setStatus(NS.Route.FindStart(p.faction, p.race) and "toohigh" or "nostart")
@@ -128,7 +132,7 @@ local function updateJob()
     local state, p = readState(turnedIn)
     -- another start path or zone block fits now (level up, the block is done, another zone): plan anew
     local section = NS.Route.FindSection({faction = p.faction, race = p.race, goal = Q.db.settings.goal, state = state,
-        current = Q.route.section and Q.route.section.key})
+        current = Q.route.section and Q.route.section.key, pinned = Q.char.pinnedSection})
     if not section or not Q.route.section or section.key ~= Q.route.section.key then return planJob() end
     Q.route:Update(state)
     Q.char.order = Q.route:Keys()
@@ -198,6 +202,19 @@ end
 function Q.IsSkipped(what)
     if type(what) == "number" then return Q.char.skipQuests[what] == true end
     return Q.char.skipSteps[what] == true
+end
+
+-- Zone blocks to choose from in the step window, and the choice (nil = automatic).
+function Q.SectionChoices()
+    local state, p = readState(turnedIn)
+    if not p.faction then return {} end
+    return NS.Route.SectionChoices({faction = p.faction, race = p.race, goal = Q.db.settings.goal, state = state,
+        pinned = Q.char.pinnedSection})
+end
+function Q.PinnedSection() return Q.char and Q.char.pinnedSection end
+function Q.PinSection(key)
+    Q.char.pinnedSection = key
+    want("plan")
 end
 
 function Q.SkipQuest(qid) Q.char.skipQuests[qid] = true; want("plan") end

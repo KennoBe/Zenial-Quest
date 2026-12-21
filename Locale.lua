@@ -69,6 +69,9 @@ NS.Labels = {
     pathEmpty = tr("Der Pfad ist leer.", "The path is empty."),
     -- UI round 2 (StepBar, MapLine, PathWindow)
     setWaypoint = tr("Wegpunkt setzen", "Set waypoint"),
+    chooseZone = tr("Gebiet wählen", "Choose region"),
+    zoneAuto = tr("Automatisch", "Automatic"),
+    zoneChoice = tr("%s (%d–%d)", "%s (%d–%d)"),
     skipStep = tr("Schritt auslassen", "Leave out step"),
     skipQuest = tr("Quest auslassen", "Leave out quest"),
 }

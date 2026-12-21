@@ -120,6 +120,32 @@ function UI.StepMenu(owner, step)
     end)
 end
 
+-- Click on the region name: automatic or one of the zone blocks that fit the level now.
+function UI.ZoneMenu(owner)
+    local menu = _G.MenuUtil
+    if type(menu) ~= "table" or type(menu.CreateContextMenu) ~= "function" then return end
+    local choices = Q.SectionChoices()
+    if #choices == 0 then return end
+    local pinned = Q.PinnedSection()
+    pcall(menu.CreateContextMenu, owner, function(_, root)
+        if root.CreateTitle then root:CreateTitle(L.chooseZone) end
+        local function add(text, selected, pick)
+            if root.CreateRadio then
+                root:CreateRadio(text, function() return selected end, pick)
+            else
+                root:CreateButton((selected and "> " or "") .. text, pick)
+            end
+        end
+        add(L.zoneAuto, pinned == nil, function() Q.PinSection(nil) end)
+        for _, c in ipairs(choices) do
+            local names = {}
+            for _, z in ipairs(c.zones) do names[#names + 1] = Tx.ZoneName(z) end
+            local text = string.format(L.zoneChoice, table.concat(names, ", "), math.floor(c.from), math.floor(c.to))
+            add(text, c.key == pinned, function() Q.PinSection(c.key) end)
+        end
+    end)
+end
+
 -- What a click on a row or the current step does, by mouse button.
 function UI.RowClick(owner, step, button)
     if not step then return end
@@ -245,6 +271,19 @@ local function build()
         UI.RefreshStepBar()
     end)
     draggable(frame.header, frame)
+    -- the region name itself opens the choice of zone blocks
+    frame.zoneButton = CreateFrame("Button", nil, frame.header)
+    frame.zoneButton:SetPoint("TOPLEFT", frame.header, "TOPLEFT", 0, 0)
+    frame.zoneButton:SetPoint("BOTTOMLEFT", frame.header, "BOTTOMLEFT", 0, 0)
+    frame.zoneButton:SetWidth(WIDTH - 76 - 50)
+    frame.zoneButton:SetScript("OnClick", function(self) UI.ZoneMenu(self) end)
+    frame.zoneButton:SetScript("OnEnter", function(self)
+        local tip = _G.GameTooltip
+        if not (tip and tip.SetOwner) or #Q.SectionChoices() == 0 then return end
+        tip:SetOwner(self, "ANCHOR_BOTTOMLEFT"); tip:SetText(L.chooseZone); tip:Show()
+    end)
+    frame.zoneButton:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
+    draggable(frame.zoneButton, frame)
     frame.zone = K.Text(frame.header, "", "heading", "text")
     frame.zone:SetPoint("LEFT", frame.header, "LEFT", 12, 0); frame.zone:SetWidth(WIDTH - 76 - 12 - 50)
     frame.zone:SetHeight(16); frame.zone:SetWordWrap(false); frame.zone:SetJustifyH("LEFT")

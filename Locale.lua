@@ -38,6 +38,8 @@ NS.Labels = {
     showTargets = tr("Ziele und Questgegenstände im Schrittfenster", "Targets and quest items in the step window"),
     markTargets = tr("Gesuchte Gegner markieren", "Mark wanted enemies"),
     showArrow = tr("Pfeil zum Ziel", "Arrow to the goal"),
+    autoAccept = tr("Quests des Pfads automatisch annehmen", "Accept path quests automatically"),
+    autoTurnIn = tr("Quests des Pfads automatisch abgeben", "Turn in path quests automatically"),
     error = tr("Der Pfad konnte nicht berechnet werden.", "The path could not be worked out."),
     done = tr("Alles im Gebiet erledigt.", "Everything in the region is done."),
     -- settings

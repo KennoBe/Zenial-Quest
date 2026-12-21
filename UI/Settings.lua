@@ -6,16 +6,20 @@ local UI = NS.UI or {}
 NS.UI = UI
 
 local DEFAULT = {goal = "schnell", dungeons = false, elite = false, classQuests = true, stepBarShown = true, mapLineShown = true, targetsShown = true,
-    markTargets = true, arrowShown = true}
+    markTargets = true, arrowShown = true, autoAccept = false, autoTurnIn = false}
 
-local UI_KEYS = {stepBarShown = true, mapLineShown = true, targetsShown = true, markTargets = true, arrowShown = true}
+local UI_KEYS = {stepBarShown = true, mapLineShown = true, targetsShown = true, markTargets = true, arrowShown = true,
+    autoAccept = true, autoTurnIn = true}
 
 local function context()
     return {
         tr = function(value) return value end,
         default = function(key) return DEFAULT[key] end,
         read = function(key)
-            if UI_KEYS[key] then return Q.db.ui[key] ~= false end
+            if UI_KEYS[key] then
+                if DEFAULT[key] == false then return Q.db.ui[key] == true end      -- off unless switched on
+                return Q.db.ui[key] ~= false
+            end
             return Q.Option(key)
         end,
         write = function(key, value)
@@ -28,6 +32,8 @@ local function context()
             elseif key == "arrowShown" then
                 Q.db.ui.arrowShown = value
                 if UI.Arrow and UI.Arrow.Refresh then UI.Arrow.Refresh() end
+            elseif key == "autoAccept" or key == "autoTurnIn" then
+                Q.db.ui[key] = value
             elseif key == "targetsShown" or key == "markTargets" then
                 Q.db.ui[key] = value
                 if UI.ActionStrip and UI.ActionStrip.Refresh then UI.ActionStrip.Refresh() end
@@ -56,5 +62,7 @@ function UI.BuildSettings(page, view)
     form:Toggle({key = "arrowShown", label = L.showArrow})
     form:Toggle({key = "targetsShown", label = L.showTargets})
     form:Toggle({key = "markTargets", label = L.markTargets})
+    form:Toggle({key = "autoAccept", label = L.autoAccept})
+    form:Toggle({key = "autoTurnIn", label = L.autoTurnIn})
     form:Buttons({{text = L.resetSkips, onClick = function() Q.ResetSkips() end}})
 end

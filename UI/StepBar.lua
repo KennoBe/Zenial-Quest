@@ -342,7 +342,7 @@ local function build()
     -- header: zone and level band; a click folds the list away
     frame.header = CreateFrame("Button", nil, frame)
     frame.header:SetHeight(HEADER_H)
-    frame.header:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, 0); frame.header:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -76, 0)
+    frame.header:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, 0); frame.header:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -100, 0)
     frame.header:SetScript("OnClick", function()
         cfg().collapsed = not cfg().collapsed or nil
         UI.RefreshStepBar()
@@ -368,12 +368,14 @@ local function build()
     frame.band:SetHeight(14); frame.band:SetJustifyH("RIGHT")
 
     frame.waypoint = K.IconButton(frame, "pin", 22, function() UI.StepWaypoint(Q.Current()) end, L.waypoint)
-    frame.skip = K.IconButton(frame, "close", 22, function()
+    frame.skip = K.IconButton(frame, "chevronRight", 22, function()
         local step = Q.Current()
         if step then Q.SkipStep(step.key) end
-    end, L.skip)
+    end, L.skipStep)
     frame.path = K.IconButton(frame, "quests", 22, function() UI.TogglePath() end, L.openPath)
-    frame.path:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -6, -3)
+    frame.close = K.IconButton(frame, "close", 22, function() UI.SetStepBarShown(false) end, L.hideStepBar)
+    frame.close:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -6, -3)
+    frame.path:SetPoint("RIGHT", frame.close, "LEFT", -2, 0)
     frame.skip:SetPoint("RIGHT", frame.path, "LEFT", -2, 0)
     frame.waypoint:SetPoint("RIGHT", frame.skip, "LEFT", -2, 0)
 
@@ -627,6 +629,19 @@ local function showStatus(frame, message)
 end
 
 local STATUS_TEXT = {planning = "planning", loading = "planning", nodata = "nodata", nostart = "nostart", toohigh = "toohigh", error = "error"}
+
+-- Shows or hides the step window (and with it the action strip); the same switch as in the settings.
+function UI.SetStepBarShown(shown)
+    if not Q.db then return end
+    Q.db.ui.stepBarShown = shown and true or false
+    UI.RefreshStepBar()
+    if UI.ActionStrip and UI.ActionStrip.Refresh then pcall(UI.ActionStrip.Refresh) end
+end
+
+function UI.ToggleStepBar()
+    if not Q.db then return end
+    UI.SetStepBarShown(Q.db.ui.stepBarShown == false)
+end
 
 function UI.RefreshStepBar()
     if not Q.db then return end

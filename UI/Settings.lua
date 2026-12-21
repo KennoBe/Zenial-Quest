@@ -25,8 +25,7 @@ local function context()
         end,
         write = function(key, value)
             if key == "stepBarShown" then
-                Q.db.ui.stepBarShown = value
-                if UI.RefreshStepBar then UI.RefreshStepBar() end
+                if UI.SetStepBarShown then UI.SetStepBarShown(value) else Q.db.ui.stepBarShown = value end
             elseif key == "mapLineShown" then
                 Q.db.ui.mapLineShown = value
                 if NS.MapLine then NS.MapLine.Refresh() end

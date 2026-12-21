@@ -39,6 +39,30 @@ end
 -- Yards and bearing (0 = north, counter-clockwise like GetPlayerFacing) from the player to the site of a step; nil
 -- when the position, the site or the continent is unknown, or when the two are on different continents (the travel
 -- step names the way over).
+-- An objective with several places (a creature or item over a whole area): the planner picked one place from where it
+-- expected the player to come from. Once the player is on the continent, the nearest place counts instead; a switch
+-- needs a clearly nearer place, so the target does not flip between two places at the same distance.
+local SWITCH_RATIO, SWITCH_YARDS = 0.8, 40
+local function nearestSite(step, world, px, py, continent)
+    local task, site = step.task, step.site
+    if step.kind ~= "O" or type(task) ~= "table" or type(task.sites) ~= "table" or #task.sites < 2 then return site end
+    local function dist(s) local dx, dy = s.x - px, s.y - py; return math.sqrt(dx * dx + dy * dy) end
+    local best, bestD
+    for _, sid in ipairs(task.sites) do
+        local s = world.sites and world.sites[sid]
+        if s and s.x and s.y and world:Continent(s.zone) == continent then
+            local d = dist(s)
+            if not bestD or d < bestD then best, bestD = s, d end
+        end
+    end
+    if not best or best == site then return site end
+    if site and site.x and site.y and world:Continent(site.zone) == continent then
+        local cur = dist(site)
+        if not (bestD < cur * SWITCH_RATIO and cur - bestD > SWITCH_YARDS) then return site end
+    end
+    return best
+end
+
 function Arrow.Locate(step)
     local site, route = step and step.site, Q.route
     if not (site and site.x and site.y and route and route.world) then return nil end
@@ -47,6 +71,11 @@ function Arrow.Locate(step)
     local world = route.world
     local px, py, continent = world:PosOnMap(mapID, x, y)
     if not px then return nil end
+    local near = nearestSite(step, world, px, py, continent)
+    if near ~= site then                                   -- the step now leads to the nearer place: map and window follow
+        step.site, site = near, near
+        if NS.MapLine and NS.MapLine.Refresh then pcall(NS.MapLine.Refresh) end
+    end
     local target = world:Continent(site.zone)
     if target == nil or continent == nil or target ~= continent then return nil end
     local dx, dy = site.x - px, site.y - py

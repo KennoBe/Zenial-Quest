@@ -140,8 +140,15 @@ function UI.ZoneMenu(owner)
         for _, c in ipairs(choices) do
             local names = {}
             for _, z in ipairs(c.zones) do names[#names + 1] = Tx.ZoneName(z) end
-            local text = string.format(L.zoneChoice, table.concat(names, ", "), math.floor(c.from), math.floor(c.to))
-            add(text, c.key == pinned, function() Q.PinSection(c.key) end)
+            local from, to = math.floor(c.from), math.floor(c.to)
+            add(string.format(L.zoneChoice, table.concat(names, ", "), from, to), c.key == pinned,
+                function() Q.PinSection(c.key) end)
+            if #c.zones > 1 then                     -- each zone of the block on its own
+                for i, z in ipairs(c.zones) do
+                    local key = c.key .. "@" .. z
+                    add("   " .. string.format(L.zoneOnly, names[i]), key == pinned, function() Q.PinSection(key) end)
+                end
+            end
         end
     end)
 end

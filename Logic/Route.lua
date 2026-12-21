@@ -110,10 +110,20 @@ function R.FindSection(input)
     if not chain then return nil end
     local zone = dataZone(NS.Data and NS.Data[input.faction], st.mapID)
     local best, bestScore
-    -- the player's own choice (step window header) holds while the block fits the level and has open quests
-    local pinned = type(input.pinned) == "string" and tonumber(input.pinned:match("^" .. goal .. "(%d+)$"))
+    -- the player's own choice (step window header) holds while the block fits the level and has open quests:
+    -- "<goal><block>" for the whole block, "<goal><block>@<zone>" for one zone of it
+    local pinnedKey = type(input.pinned) == "string" and input.pinned or ""
+    local pinned, onlyZone = pinnedKey:match("^" .. goal .. "(%d+)@?(%d*)$")
+    pinned, onlyZone = tonumber(pinned), tonumber(onlyZone)
     local pb = pinned and chain[pinned]
-    if pb and pb.from <= level + 3 and pb.to > level - 3 and hasOpen(pb.steps, completed) then best = pinned end
+    if pb and onlyZone and not contains(pb.zones, onlyZone) then pb = nil end
+    if pb and pb.from <= level + 3 and pb.to > level - 3 and hasOpen(pb.steps, completed) then
+        if onlyZone then                            -- one zone: the world drops the quests of the other zones
+            return {key = pinnedKey, kind = "block", zones = {onlyZone}, lo = pb.lo, hi = pb.hi, from = pb.from,
+                to = pb.to, steps = pb.steps, fastSteps = goal == "schnell" and pb.steps or nil}
+        end
+        best = pinned
+    end
     for i, b in ipairs(best and {} or chain) do
         if b.from <= level + 1 and b.to > level - 3 and hasOpen(b.steps, completed) then
             if input.current == goal .. i then best = i; break end

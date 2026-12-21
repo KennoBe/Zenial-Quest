@@ -72,6 +72,7 @@ NS.Labels = {
     chooseZone = tr("Gebiet wählen", "Choose region"),
     zoneAuto = tr("Automatisch", "Automatic"),
     zoneChoice = tr("%s (%d–%d)", "%s (%d–%d)"),
+    zoneOnly = tr("nur %s", "only %s"),
     skipStep = tr("Schritt auslassen", "Leave out step"),
     skipQuest = tr("Quest auslassen", "Leave out quest"),
 }

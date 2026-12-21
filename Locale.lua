@@ -75,6 +75,10 @@ NS.Labels = {
     zoneOnly = tr("nur %s", "only %s"),
     skipStep = tr("Schritt auslassen", "Leave out step"),
     skipQuest = tr("Quest auslassen", "Leave out quest"),
+    -- step window card
+    allGoalsDone = tr("Alle Ziele erledigt", "All objectives done"),
+    goalPlace = tr("Ort aufsuchen", "Go to the place"),
+    goalUnknown = tr("Ziel", "Objective"),
 }
 local L = NS.Labels
 
@@ -196,6 +200,28 @@ function T.EventText(ev)
         return string.format(L.bind, T.TargetName({"n", ev.who.npc}) or ev.who.name)
     end
     return nil
+end
+
+-- What a quest asks for, from the data set (for a quest that is not in the log yet): {{text, done = 0, need, finished = false}}.
+-- Only the objectives the planner knows (creatures, objects, items, places); a missing count gives need = 0.
+local GOAL_KIND = {kill = "n", use = "n", object = "o", item = "i"}
+function T.QuestGoals(qid)
+    local data = NS.Quest.Data()
+    local rec = data and data.quests[qid]
+    local out = {}
+    for _, o in ipairs(rec and rec.o or {}) do
+        local kind = GOAL_KIND[o.t]
+        local text
+        if kind then
+            text = T.TargetName({kind, o.id}) or L.goalUnknown
+        elseif o.t == "explore" or o.t == "hint" then
+            text = L.goalPlace
+        end
+        if text then
+            out[#out + 1] = {text = text, done = 0, need = type(o.c) == "number" and o.c or 0, finished = false, type = o.t}
+        end
+    end
+    return out
 end
 
 -- Why a quest is not in the path ({quest, code, arg} of Route offPath).

@@ -447,7 +447,8 @@ local function build()
     frame.xpGain:ClearAllPoints(); frame.xpGain:SetPoint("TOPRIGHT", frame.header, "TOPRIGHT", -14, -(TOP_H + 12))
     frame.xpGain:SetWidth(250)
     frame.xpLeft:SetAlpha(0); frame.xpGain:SetAlpha(0)
-    frame.header:SetScript("OnEnter", function(self)
+    -- the tooltip sits on the experience bar and the level text only: the buttons of the head line stay free
+    local function xpTip(self)
         local tip = _G.GameTooltip
         if not (tip and tip.SetOwner) or not frame.xp:IsShown() then return end
         tip:SetOwner(self, "ANCHOR_TOP")
@@ -456,8 +457,19 @@ local function build()
         local gain = frame.xpGain:GetText()
         if gain and gain ~= "" then tip:AddLine(gain, Th.PaletteColor("textSoft")) end
         tip:Show()
-    end)
-    frame.header:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
+    end
+    local function hideTip() if _G.GameTooltip then _G.GameTooltip:Hide() end end
+    frame.xpHover = CreateFrame("Button", nil, frame.header)              -- the bar line, a little taller than the bar
+    frame.xpHover:SetPoint("TOPLEFT", frame.header, "TOPLEFT", 0, -(TOP_H - 2))
+    frame.xpHover:SetPoint("BOTTOMRIGHT", frame.header, "BOTTOMRIGHT", 0, 0)
+    frame.bandHover = CreateFrame("Button", nil, frame.header)            -- the level text left of the buttons
+    frame.bandHover:SetPoint("TOPRIGHT", frame.header, "TOPRIGHT", -(TOP_BTNS + 4), 0)
+    frame.bandHover:SetSize(90, TOP_H)
+    for _, hover in ipairs({frame.xpHover, frame.bandHover}) do
+        hover:SetScript("OnEnter", xpTip); hover:SetScript("OnLeave", hideTip)
+        hover:SetScript("OnClick", function() frame.header:Click() end)
+        draggable(hover, frame)
+    end
     frame.headLine = frame:CreateTexture(nil, "ARTWORK")        -- under the head
     frame.headLine:SetHeight(1)
     frame.headLine:SetPoint("TOPLEFT", frame, "TOPLEFT", 1, -HEAD_H); frame.headLine:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -1, -HEAD_H)
@@ -474,6 +486,11 @@ local function build()
     frame.path:SetPoint("RIGHT", frame.close, "LEFT", -2, 0)
     frame.skip:SetPoint("RIGHT", frame.path, "LEFT", -2, 0)
     frame.waypoint:SetPoint("RIGHT", frame.skip, "LEFT", -2, 0)
+    -- the head buttons lie above the head (same parent level otherwise: the head could take their clicks)
+    local headLevel = frame.header.GetFrameLevel and frame.header:GetFrameLevel() or 1
+    for _, b in ipairs({frame.waypoint, frame.skip, frame.path, frame.close}) do
+        if b.SetFrameLevel then b:SetFrameLevel(headLevel + 3) end
+    end
 
     -- the thread: one line through the whole list
     frame.thread = frame:CreateTexture(nil, "ARTWORK")

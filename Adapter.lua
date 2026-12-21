@@ -132,8 +132,15 @@ function A.KnownTaxiNodes()
 end
 
 -- Title in the client's language, if the client knows the quest (also for turned-in quests).
+-- A value the game withholds (instances, combat): it must not be compared or concatenated.
+local function secret(value)
+    return type(_G.issecretvalue) == "function" and _G.issecretvalue(value) == true
+end
+A.Secret = secret
+
 function A.QuestTitle(id)
     local title = call(api(C_QuestLog, "GetTitleForQuestID"), id)
+    if secret(title) then return nil end
     if type(title) == "string" and title ~= "" then return title end
     return nil
 end
@@ -148,6 +155,7 @@ function A.NpcName(id)
     local info = call(api(C_TooltipInfo, "GetHyperlink"), "unit:Creature-0-0-0-0-" .. id .. "-0000000000")
     local line = type(info) == "table" and type(info.lines) == "table" and info.lines[1]
     local text = type(line) == "table" and line.leftText
+    if secret(text) then return nil end
     if type(text) == "string" and text ~= "" then return text end
     return nil
 end
@@ -182,7 +190,7 @@ function A.QuestObjectives(id)
     local out = {}
     if type(list) ~= "table" then return out end
     for _, o in ipairs(list) do
-        if type(o) == "table" and type(o.text) == "string" and o.text ~= "" then
+        if type(o) == "table" and not secret(o.text) and not secret(o.numFulfilled) and type(o.text) == "string" and o.text ~= "" then
             out[#out + 1] = {text = o.text, done = num(o.numFulfilled) or 0, need = num(o.numRequired) or 0,
                 finished = o.finished == true, type = type(o.type) == "string" and o.type or ""}
         end
@@ -221,6 +229,7 @@ end
 function A.MapName(mapID)
     local info = call(api(C_Map, "GetMapInfo"), mapID)
     local name = type(info) == "table" and info.name
+    if secret(name) then return nil end
     if type(name) == "string" and name ~= "" then return name end
     return nil
 end

@@ -113,25 +113,37 @@ end
 -- The use item the game names for each quest of the first steps that is in the log (the quest log's special item,
 -- the one Blizzard's tracker shows a button for): {[itemID] = true}.
 local function logItems()
-    local ids = {}
-    local logIndexOf = C_QuestLog and C_QuestLog.GetLogIndexForQuestID
-    local steps, seen = Q.Steps(), {}
+    local ids, wantedQuests = {}, {}
+    local steps = Q.Steps()
     for i = 1, math.min(#steps, ITEM_SCAN_STEPS) do
         local qid = steps[i].quest
-        if qid and qid > 0 and not seen[qid] then
-            seen[qid] = true
-            local index = call(logIndexOf, qid)
-            if type(index) == "number" and index > 0 then
-                local link = call(GetQuestLogSpecialItemInfo, index)
-                local id = type(link) == "string" and tonumber(link:match("item:(%d+)"))
-                if id then ids[id] = true end
-            end
+        if qid and qid > 0 then wantedQuests[qid] = true end
+    end
+    if not next(wantedQuests) then return ids end
+    local log = C_QuestLog
+    local shown = log and call(log.GetNumQuestLogEntries)
+    for index = 1, tonumber(shown) or 0 do                  -- the log by index: no lookup function is needed
+        local info = call(log.GetInfo, index)
+        if type(info) == "table" and not info.isHeader and wantedQuests[info.questID] then
+            local link = call(GetQuestLogSpecialItemInfo, index)
+            local id = type(link) == "string" and tonumber(link:match("item:(%d+)"))
+            if id then ids[id] = true end
         end
     end
     return ids
 end
 
 -- Item ids in the bags, each once; quest[id] = true when the game marks the item as a quest item.
+-- Item functions: the client may only have them in C_Item (the old globals are gone there), older ones only globally.
+local function itemSpell(id)
+    return call(C_Item and C_Item.GetItemSpell, id) or call(GetItemSpell, id)
+end
+local function itemInstant(id)
+    local r = {call(C_Item and C_Item.GetItemInfoInstant, id)}
+    if r[1] == nil then r = {call(GetItemInfoInstant, id)} end
+    return unpack(r, 1, 7)
+end
+
 local function bagItemIds()
     local ids, seen, quest = {}, {}, {}
     local cont = C_Container
@@ -153,7 +165,7 @@ local function bagItemIds()
 end
 
 local function itemIcon(id)
-    return call(GetItemIcon, id) or (C_Item and call(C_Item.GetItemIconByID, id)) or select(5, call(GetItemInfoInstant, id))
+    return call(GetItemIcon, id) or (C_Item and call(C_Item.GetItemIconByID, id)) or select(5, itemInstant(id))
 end
 
 local function collectItems()
@@ -167,8 +179,8 @@ local function collectItems()
     end)
     for _, id in ipairs(ids) do
         if #list >= MAX_ITEMS then break end
-        if call(GetItemSpell, id) then
-            local classID = select(6, call(GetItemInfoInstant, id))
+        if itemSpell(id) then
+            local classID = select(6, itemInstant(id))
             if fromLog[id] or named[id] or questItem[id] or classID == QUEST_CLASS then
                 list[#list + 1] = {id = id, icon = itemIcon(id)}
             end
@@ -274,7 +286,7 @@ end
 local function updateItemButton(b)
     local id = b.itemId
     if not id then return end
-    local count = call(GetItemCount, id)
+    local count = call(C_Item and C_Item.GetItemCount, id) or call(GetItemCount, id)
     b.count:SetText(count and count > 1 and tostring(count) or "")
     if b.cooldown and b.cooldown.SetCooldown then
         local start, duration = itemCooldown(id)

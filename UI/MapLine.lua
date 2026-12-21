@@ -90,9 +90,41 @@ local function onClick(pin)
     if UI().FocusStep then UI().FocusStep(step) end
 end
 
+-- Pins are plain frames that take the mouse with OnEnter and OnLeave only: the gamepad interface treats a Button or a
+-- frame with an OnMouseDown/OnMouseUp script on the map canvas as its own and reads that script back, which taints the
+-- map. A left click is a GLOBAL_MOUSE_DOWN and GLOBAL_MOUSE_UP over the same pin; the right button passes to the map.
+local hovered, pressed
+local mouse = CreateFrame("Frame")
+mouse:SetScript("OnEvent", function(_, event, button)
+    if button ~= "LeftButton" then return end
+    if event == "GLOBAL_MOUSE_DOWN" then
+        pressed = hovered
+    elseif pressed and pressed == hovered and pressed:IsShown() then
+        local pin = pressed
+        pressed = nil
+        onClick(pin)
+    else
+        pressed = nil
+    end
+end)
+M.PinMouse = mouse
+
+local function listenMouse(on)
+    if on == mouse.listening then return end
+    mouse.listening = on
+    local fn = on and mouse.RegisterEvent or mouse.UnregisterEvent
+    pcall(fn, mouse, "GLOBAL_MOUSE_DOWN")
+    pcall(fn, mouse, "GLOBAL_MOUSE_UP")
+end
+
+local function passRightButton(pin)
+    if pin.passSet or (InCombatLockdown and InCombatLockdown()) then return end
+    if pin.SetPassThroughButtons then pcall(pin.SetPassThroughButtons, pin, "RightButton") end
+    pin.passSet = true
+end
+
 local function newPin(index)
-    local pin = CreateFrame("Button", nil, holder)
-    pin:RegisterForClicks("LeftButtonUp")
+    local pin = CreateFrame("Frame", nil, holder)
     pin:EnableMouse(true)
     pin.ring = pin:CreateTexture(nil, "ARTWORK")
     pin.ring:SetAllPoints()
@@ -103,9 +135,12 @@ local function newPin(index)
     call(pin.dot.SetAtlas, pin.dot, "WhiteCircle-RaidBlips")
     pin.label = K.Text(pin, "", "overline", "goldText")
     pin.label:SetPoint("CENTER", pin, "CENTER", 0, 0); pin.label:SetJustifyH("CENTER")
-    pin:SetScript("OnEnter", showTip)
-    pin:SetScript("OnLeave", function() UI().HideTooltip() end)
-    pin:SetScript("OnClick", onClick)
+    pin:SetScript("OnEnter", function(self) hovered = self; showTip(self) end)
+    pin:SetScript("OnLeave", function(self)
+        if hovered == self then hovered = nil end
+        UI().HideTooltip()
+    end)
+    passRightButton(pin)
     pins[index] = pin
     return pin
 end
@@ -123,6 +158,7 @@ local function ensureHolder(canvas)
         holder:SetParent(canvas)
     end
     holder:SetAllPoints(canvas)
+    listenMouse(true)
     -- Over OpenMap's stitched art, else it would hide the points.
     local api = openMap()
     local top = api and call(api.ArtTopLevel)
@@ -133,6 +169,8 @@ end
 
 local function hide()
     drawn = 0
+    hovered, pressed = nil, nil
+    listenMouse(false)
     if not holder then return end
     for _, pin in ipairs(pins) do pin:Hide() end
     for _, line in ipairs(lines) do line:Hide() end
@@ -224,6 +262,7 @@ local function refresh()
         pin:ClearAllPoints()
         -- offsets count in the pin's own (scaled) units
         pin:SetPoint("CENTER", holder, "TOPLEFT", g.x * w * scale, -g.y * h * scale)
+        passRightButton(pin)
         pin:Show()
     end
     for i = #groups + 1, #pins do pins[i]:Hide() end

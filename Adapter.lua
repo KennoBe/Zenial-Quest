@@ -198,22 +198,23 @@ function A.InLog(id)
     return call(api(C_QuestLog, "IsOnQuest"), id) == true
 end
 
--- Opens the quest in the game's quest log (on the player's click, out of combat only). True when a call was made.
-function A.OpenQuest(id)
-    if A.Combat() or not num(id) then return false end
-    if type(_G.QuestMapFrame_OpenToQuestDetails) == "function" then
-        return pcall(_G.QuestMapFrame_OpenToQuestDetails, id)
-    end
-    local index = num(call(api(C_QuestLog, "GetLogIndexForQuestID"), id))
-    if index and type(_G.QuestLog_OpenToQuest) == "function" then return pcall(_G.QuestLog_OpenToQuest, index) end
-    return false
+-- Opens the world map on a map of the game, through C_Map.OpenWorldMap only and never in combat: the client's Lua
+-- openers (OpenWorldMap, QuestMapFrame_OpenToQuestDetails, OpenQuestLog) taint the map frame when addon code calls them.
+function A.OpenMap(mapID)
+    if A.Combat() or not num(mapID) then return false end
+    local open = api(C_Map, "OpenWorldMap")
+    if not open then return false end
+    return (pcall(open, mapID))
 end
 
--- Opens the world map on a map of the game.
-function A.OpenMap(mapID)
-    if not num(mapID) then return false end
-    if type(_G.OpenWorldMap) == "function" then return pcall(_G.OpenWorldMap, mapID) end
-    return false
+-- Opens the quest in the map's quest log: the quest selected, the map opened at its zone (on the player's click, out
+-- of combat only). True when the map was opened.
+function A.OpenQuest(id)
+    if A.Combat() or not num(id) or not api(C_Map, "OpenWorldMap") then return false end
+    call(api(C_QuestLog, "SetSelectedQuest"), id)
+    local mapID = num(call(api(C_QuestLog, "GetQuestUiMapID"), id)) or num(call(_G.GetQuestUiMapID, id))
+        or num(call(api(C_Map, "GetBestMapForUnit"), "player"))
+    return mapID and A.OpenMap(mapID) or false
 end
 
 -- Name of a map in the client's language (language independent lookup by id).

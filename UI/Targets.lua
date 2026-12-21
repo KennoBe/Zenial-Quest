@@ -1,9 +1,10 @@
 local _, NS = ...
--- Action strip below the step window: buttons for the creatures / NPCs the next steps need (click targets them and
--- gives a wanted creature its raid mark; nothing is marked by hovering or by nameplates, the owner's choice) and for usable quest items from the bags. The strip and its secure buttons hang on
--- UIParent, never on the step window: a frame with a protected child anchored to it turns protected itself and the
--- window could no longer change its height in combat. In combat nothing secure is touched; changes wait for
--- PLAYER_REGEN_ENABLED.
+-- Action strip below the step window: buttons for the creatures / NPCs the next steps need and for usable quest items
+-- from the bags. A click on a target button targets the unit and gives a wanted creature its raid mark; nothing is
+-- marked by hovering or by nameplates (the owner's choice). The mark is the secure macro's own /tm line: addon code
+-- must not call SetRaidTarget in Forever (blocked action). The strip and its secure buttons hang on UIParent, never on
+-- the step window: a frame with a protected child anchored to it turns protected itself and the window could no longer
+-- change its height in combat. In combat nothing secure is touched; changes wait for PLAYER_REGEN_ENABLED.
 local Q, Tx, A = NS.Quest, NS.Texts, NS.Adapter
 local Th, K = NS.Theme, NS.Kit
 local UI = NS.UI or {}
@@ -127,21 +128,17 @@ local function mayMark()
     return call(UnitIsGroupLeader, "player") == true or call(UnitIsGroupAssistant, "player") == true
 end
 
-local function markUnit(unit)
-    if not (Q.db and Q.db.ui) or Q.db.ui.markTargets == false or Q.status ~= "ready" then return end
-    if type(unit) ~= "string" then return end
-    local guid = call(UnitGUID, unit)
-    if type(guid) ~= "string" then return end
-    local kind, npc = guid:match("^(%a+)%-%d+%-%d+%-%d+%-%d+%-(%d+)")
-    if kind ~= "Creature" and kind ~= "Vehicle" then return end
-    local entry = wanted.byNpc[tonumber(npc)]
-    if not (entry and entry.mark) then return end
-    if call(UnitIsDead, unit) then return end
-    if call(UnitCanAttack, "player", unit) ~= true then return end
-    if call(GetRaidTargetIndex, unit) ~= nil then return end      -- the same index again would remove the mark
-    if not mayMark() then return end
-    call(SetRaidTarget, unit, entry.mark)
+-- The macro of a target button: a corpse in the target is dropped, /targetexact takes the next unit of the name when
+-- the target already has it, and a wanted creature gets its mark (only alive and hostile, only when the player may mark).
+local function targetMacro(entry)
+    local lines = {"/cleartarget [dead]", "/targetexact " .. entry.name}
+    local markOn = Q.db and Q.db.ui and Q.db.ui.markTargets ~= false
+    if entry.mark and markOn and mayMark() then
+        lines[#lines + 1] = "/tm [@target,harm,nodead] " .. entry.mark
+    end
+    return table.concat(lines, "\n")
 end
+Strip.TargetMacro = targetMacro
 
 -- ---------------------------------------------------------------------------------------------
 -- Buttons
@@ -163,7 +160,6 @@ local function newButton(isTarget)
     local b = CreateFrame("Button", nil, strip, "SecureActionButtonTemplate")
     -- both: the secure template acts on up or down depending on the ActionButtonUseKeyDown setting
     b:RegisterForClicks("AnyUp", "AnyDown")
-    if isTarget then b:HookScript("PostClick", function(self) Strip.OnTargetClick(self) end) end
     b:SetSize(isTarget and TARGET_W or ITEM_W, HEIGHT - 2 * PAD)
     b.hover = b:CreateTexture(nil, "BACKGROUND"); b.hover:SetAllPoints()
     Th.Tint(b.hover, "SetColorTexture", "hover", .09); b.hover:Hide()
@@ -274,7 +270,7 @@ local function apply()
             local entry = slot.target
             b.itemId, b.step, b.targetName, b.entry = nil, entry.step, entry.name, entry
             b:SetAttribute("type", "macro")
-            b:SetAttribute("macrotext", "/targetexact " .. entry.name)
+            b:SetAttribute("macrotext", targetMacro(entry))
             b.label:SetText(entry.name)
             setPortrait(b, entry)
         else
@@ -333,31 +329,9 @@ function Strip.Refresh()
     apply()
 end
 
--- The last click on a target button: its npc id and when. The secure macro targets during the click; the mark follows
--- right after (PostClick) or with the target change it caused.
-local clickedNpc, clickedAt = nil, 0
-local CLICK_WINDOW = 1.0
-
-local function markClicked()
-    if not clickedNpc or (A.Now() - clickedAt) > CLICK_WINDOW then return end
-    local guid = call(UnitGUID, "target")
-    local npc = type(guid) == "string" and tonumber(guid:match("^%a+%-%d+%-%d+%-%d+%-%d+%-(%d+)"))
-    if npc == clickedNpc then
-        clickedNpc = nil
-        markUnit("target")
-    end
-end
-
-function Strip.OnTargetClick(button)
-    local entry = button and button.entry
-    if not entry then return end
-    clickedNpc, clickedAt = entry.npc, A.Now()
-    markClicked()
-end
-
 local function onEvent(_, event)
     if not Q.db then return end
-    if event == "PLAYER_TARGET_CHANGED" then markClicked()
+    if event == "GROUP_ROSTER_UPDATE" or event == "PARTY_LEADER_CHANGED" then apply()        -- mark line on or off
     elseif event == "PLAYER_REGEN_ENABLED" then
         if pending then
             if Q.status == "ready" then items = collectItems() end
@@ -372,7 +346,7 @@ local function onEvent(_, event)
 end
 
 events = CreateFrame("Frame")
-for _, name in ipairs({"PLAYER_TARGET_CHANGED",
+for _, name in ipairs({"GROUP_ROSTER_UPDATE", "PARTY_LEADER_CHANGED",
     "PLAYER_REGEN_ENABLED", "BAG_UPDATE_DELAYED", "BAG_UPDATE_COOLDOWN"}) do
     pcall(events.RegisterEvent, events, name)
 end

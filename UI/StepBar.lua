@@ -27,6 +27,7 @@ local MAIN_COUNT_W, MAIN_H, SEG_GAP, MAX_SEGMENTS = 64, 8, 4, 10   -- main progr
 local ITEM_ICON, TIME_W = 20, 48         -- use item symbol and time at the right of a next step
 local MAX_OBJECTIVES, MAX_EVENTS = 6, 2
 local TOP_BTNS = 100                     -- the four buttons at the right of the zone line
+local MAX_PARTNERS, MENU_PARTNERS, GROUP_W = 5, 3, 110   -- names in the tooltip, in the menu; width of the mark
 local GRIP = "Interface\\AddOns\\ZenialQuest\\Media\\ResizeGrip.tga"
 local FADE = 0.15                    -- the only motion: the new current step fades in
 local TICK = 0.25                    -- distance and arrow: a few times per second, not every frame
@@ -126,6 +127,11 @@ function UI.StepTooltip(owner, step, qid)
         local name = map and A.MapName(map)
         tip:AddLine((name and name .. "  " or "") .. string.format("%.1f, %.1f", site.zx, site.zy), Th.PaletteColor("goldDim"))
     end
+    local partners = NS.Group.Of(qid)                        -- who has the quest too
+    for i = 1, math.min(#partners, MAX_PARTNERS) do
+        tip:AddLine(NS.Group.Line(partners[i]), Th.PaletteColor(partners[i].inGroup and "success" or "accentBlue"))
+    end
+    if #partners > MAX_PARTNERS then tip:AddLine(string.format(L.moreTargets, #partners - MAX_PARTNERS), Th.PaletteColor("dim")) end
     tip:Show()
 end
 
@@ -143,7 +149,7 @@ function UI.StepClick(step, qid)
     if map then A.OpenMap(map) end
 end
 
--- Right click: waypoint, leave out the step, leave out the quest.
+-- Right click: waypoint, leave out the step or the quest, take the last one back; partners: invite, whisper, Community.
 function UI.StepMenu(owner, step)
     local menu = _G.MenuUtil
     if not step or type(menu) ~= "table" or type(menu.CreateContextMenu) ~= "function" then return end
@@ -151,6 +157,16 @@ function UI.StepMenu(owner, step)
         root:CreateButton(L.setWaypoint, function() UI.StepWaypoint(step) end)
         root:CreateButton(L.skipStep, function() Q.SkipStep(step.key) end)
         if step.quest then root:CreateButton(L.skipQuest, function() Q.SkipQuest(step.quest) end) end
+        if Q.CanUndoSkip() then root:CreateButton(L.undoSkip, function() Q.UndoSkip() end) end
+        local partners = NS.Group.Of(step.quest)
+        for i = 1, math.min(#partners, MENU_PARTNERS) do
+            local p = partners[i]
+            if NS.Community.CanInvite(p.key, step.quest) then
+                root:CreateButton(string.format(L.invite, p.name), function() NS.Community.Invite(p.key, step.quest) end)
+            end
+            root:CreateButton(string.format(L.whisper, p.name), function() NS.Community.Whisper(p.key) end)
+        end
+        if #partners > 0 then root:CreateButton(L.openCommunity, function() NS.Community.Open(step.quest) end) end
     end)
 end
 
@@ -350,6 +366,8 @@ local function newRow(frame, i)
     row.item = row:CreateTexture(nil, "ARTWORK"); row.item:SetSize(ITEM_ICON, ITEM_ICON)    -- the use item, display only
     row.item:SetPoint("TOPRIGHT", row, "TOPRIGHT", -(RIGHT_X + TIME_W + 6), -3); row.item:Hide()
     row.detail = text(row, "caption", "dim"); put(row.detail, row, LEFT_X, 18, RIGHT_X)
+    row.group = text(row, "caption", "accentBlue", "RIGHT"); row.group:SetWidth(GROUP_W)    -- who has the quest too
+    row.group:ClearAllPoints(); row.group:SetPoint("TOPRIGHT", row, "TOPRIGHT", -RIGHT_X, -18)
     draggable(row, frame)
     row:SetScript("OnClick", function(self, button) UI.RowClick(self, self.step, button) end)
     row:SetScript("OnEnter", function(self) self.hover:Show(); if self.step then UI.StepTooltip(self, self.step) end end)
@@ -523,6 +541,8 @@ local function build()
     card.sep:SetPoint("BOTTOMLEFT", card, "BOTTOMLEFT", LEFT_X, 0); card.sep:SetPoint("BOTTOMRIGHT", card, "BOTTOMRIGHT", -RIGHT_X, 0)
     Th.Tint(card.sep, "SetColorTexture", "line")
     frame.lead = text(card, "caption", "goldDim"); put(frame.lead, card, LEFT_X, 5, 100)
+    frame.group = text(card, "caption", "accentBlue", "RIGHT"); frame.group:SetWidth(GROUP_W)
+    frame.group:ClearAllPoints(); frame.group:SetPoint("TOPRIGHT", card, "TOPRIGHT", -RIGHT_X, -5)
     frame.title = text(card, "title", "goldText"); put(frame.title, card, LEFT_X, 18, 100)
     frame.arrow = K.Icon(card, "chevronRight", 18, "gold")
     frame.arrow:SetPoint("TOPRIGHT", card, "TOPRIGHT", -(RIGHT_X + 58), -20)
@@ -780,6 +800,9 @@ local function fillCard(card, step, width)
     local frame = bar
     local verb, name = Tx.StepParts(step)
     frame.lead:SetText(Tx.StepLead(step, verb)); frame.title:SetText(name)
+    local with = NS.Group.Short(step.quest)
+    frame.group:SetText(with or ""); frame.group:SetShown(with ~= nil)
+    put(frame.lead, card, LEFT_X, 5, with and (RIGHT_X + GROUP_W + 6) or 100)
     local y = STRIP_Y
     local room = stripHeight()
     if room > 0 then y = y + room + 6 end
@@ -873,14 +896,30 @@ function UI.SetStepBarShown(shown)
     if UI.ActionStrip and UI.ActionStrip.Refresh then pcall(UI.ActionStrip.Refresh) end
 end
 
+-- Instances: the window is out of the way there (setting, on), unless the path itself leads into dungeons or the player
+-- asked for it with the minimap icon. The wish ends with the next loading screen.
+local shownInside = false
+local function outOfPlace()
+    if Q.db.ui.hideInstances == false then return false end
+    local kind = A.Instance()
+    if not kind then return false end
+    return not (kind == "party" and Q.Option("dungeons") == true)
+end
+local function hiddenByInstance() return not shownInside and outOfPlace() end
+
 function UI.ToggleStepBar()
     if not Q.db then return end
+    if Q.db.ui.stepBarShown ~= false and outOfPlace() then   -- inside the click counts for this instance only
+        shownInside = not shownInside
+        UI.RefreshStepBar()
+        return
+    end
     UI.SetStepBarShown(Q.db.ui.stepBarShown == false)
 end
 
 function UI.RefreshStepBar()
     if not Q.db then return end
-    if Q.db.ui.stepBarShown == false then
+    if Q.db.ui.stepBarShown == false or hiddenByInstance() then
         if bar then bar:Hide() end
         return
     end
@@ -946,6 +985,9 @@ function UI.RefreshStepBar()
             row.title:SetText(rowTitle(next))
             row.time:SetText((next.at and step.at) and clock(next.at - step.at) or "")
             row.detail:SetText(rowDetail(next, step))
+            local with = NS.Group.Short(next.quest)
+            row.group:SetText(with or ""); row.group:SetShown(with ~= nil)
+            put(row.detail, row, LEFT_X, 18, with and (RIGHT_X + GROUP_W + 6) or RIGHT_X)
             row.same:SetShown(next.quest ~= nil and next.quest == step.quest)
             row.sep:SetShown(i > 1)
             local icon = itemOf and next.kind == "O" and next.task and next.task.unit == "use" and itemOf(next.quest) or nil
@@ -976,5 +1018,12 @@ function UI.RefreshStepBar()
     UI.UpdateStepBarArrow()
     if frame.placedWidth ~= width then frame.placedWidth = width; placeStrip() end   -- the strip is as wide as the card
 end
+
+local loading = CreateFrame("Frame")
+loading:RegisterEvent("PLAYER_ENTERING_WORLD")
+loading:SetScript("OnEvent", function()
+    shownInside = false
+    if Q.db then UI.RefreshStepBar() end
+end)
 
 Q.OnChange(function() UI.RefreshStepBar() end)

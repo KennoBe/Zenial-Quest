@@ -7,10 +7,11 @@ NS.UI = UI
 
 local DEFAULT = {goal = "schnell", dungeons = false, elite = false, classQuests = true, stepBarShown = true, mapLineShown = true, miniMapShown = true, tooltipLines = true, targetsShown = true,
     markTargets = true, arrowShown = true, autoAccept = false, autoTurnIn = false,
-    measureGrind = false}
+    measureGrind = false, groupHints = false, hideInstances = true}
 
 local UI_KEYS = {stepBarShown = true, mapLineShown = true, miniMapShown = true, tooltipLines = true, targetsShown = true, markTargets = true, arrowShown = true,
-    autoAccept = true, autoTurnIn = true, measureGrind = true}
+    autoAccept = true, autoTurnIn = true, measureGrind = true,
+    groupHints = true, hideInstances = true}
 
 local function context()
     return {
@@ -26,6 +27,11 @@ local function context()
         write = function(key, value)
             if key == "stepBarShown" then
                 if UI.SetStepBarShown then UI.SetStepBarShown(value) else Q.db.ui.stepBarShown = value end
+            elseif key == "groupHints" then
+                NS.Group.SetShown(value)
+            elseif key == "hideInstances" then
+                Q.db.ui.hideInstances = value
+                if UI.RefreshStepBar then UI.RefreshStepBar() end
             elseif key == "mapLineShown" then
                 Q.db.ui.mapLineShown = value
                 if NS.MapLine then NS.MapLine.Refresh() end
@@ -64,6 +70,7 @@ function UI.BuildSettings(page, view)
     -- what is shown
     form:Card(L.cardDisplay)
     form:Toggle({key = "stepBarShown", label = L.showStepBar})
+    form:Toggle({key = "hideInstances", label = L.hideInstances})
     form:Toggle({key = "mapLineShown", label = L.showMapLine})
     form:Toggle({key = "miniMapShown", label = L.showMiniMap})
     form:Toggle({key = "arrowShown", label = L.showArrow})
@@ -74,6 +81,8 @@ function UI.BuildSettings(page, view)
     form:Toggle({key = "markTargets", label = L.markTargets})
     form:Toggle({key = "autoAccept", label = L.autoAccept})
     form:Toggle({key = "autoTurnIn", label = L.autoTurnIn})
+    form:Card(L.cardGroup)
+    form:Toggle({key = "groupHints", label = L.groupHints})
     form:Card(L.preview)
     form:Toggle({key = "measureGrind", label = L.measureGrind})
     form:Note({text = function()

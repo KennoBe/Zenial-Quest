@@ -71,8 +71,10 @@ local function readState(extraCompleted)
     for qid in pairs(extraCompleted or {}) do completed[qid] = true end
     local log = A.Log()
     for qid in pairs(completed) do log[qid] = nil end
+    -- the hearthstone counts only when the character has it and the inn it is bound to is known
+    local hearthIn = Q.char.bind and A.HearthIn() or nil
     return {level = p.level, xp = p.xp, mapID = mapID, x = x, y = y, completed = completed, log = log,
-        nodes = Q.char.nodes}, p
+        nodes = Q.char.nodes, bind = hearthIn and Q.char.bind or nil, hearthIn = hearthIn}, p
 end
 
 -- ------------------------------------------------------------------ background work
@@ -217,11 +219,23 @@ function Q.PinSection(key)
     want("plan")
 end
 
-function Q.SkipQuest(qid) Q.char.skipQuests[qid] = true; want("plan") end
+-- The last thing left out in this session can be taken back (one step deep per entry, newest first).
+local undo = {}
+function Q.CanUndoSkip()
+    while #undo > 0 and not Q.IsSkipped(undo[#undo]) do undo[#undo] = nil end     -- brought back another way
+    return undo[#undo]
+end
+function Q.UndoSkip()
+    local what = Q.CanUndoSkip()
+    if what then undo[#undo] = nil; Q.Unskip(what) end
+end
+
+function Q.SkipQuest(qid) Q.char.skipQuests[qid] = true; undo[#undo + 1] = qid; want("plan") end
 function Q.SkipStep(key)
     local qid, kind = NS.Route.ParseKey(key)
     if kind == "A" or kind == "T" then return Q.SkipQuest(qid) end   -- without accept or turn-in the quest is gone
     Q.char.skipSteps[key] = true
+    undo[#undo + 1] = key
     want("plan")
 end
 function Q.Unskip(what)
@@ -233,6 +247,26 @@ function Q.ResetSkips()
     want("plan")
 end
 
+-- ------------------------------------------------------------------ hearthstone
+-- The game names the bound place only as text; the inn is the nearest one of the data set at the moment of binding.
+local function rememberBind()
+    local world = Q.route and Q.route.world
+    local mapID, x, y = A.Position()
+    if not (world and mapID and x) then return end
+    local px, py, continent = world:PosOnMap(mapID, x, y)
+    if not px then return end
+    local best, bestDist
+    for _, inn in ipairs(world.travel.inns) do
+        local wx, wy, zone = world:PlacePos(inn[2])
+        if wx and world:Continent(zone) == continent then
+            local d = (wx - px) ^ 2 + (wy - py) ^ 2
+            if not bestDist or d < bestDist then best, bestDist = inn[1], d end
+        end
+    end
+    -- further than 100 yd: not one of the known inns
+    Q.char.bind = best and bestDist <= 10000 and best or nil
+end
+
 -- ------------------------------------------------------------------ events
 local driver = CreateFrame("Frame")
 local pendingAt
@@ -242,6 +276,7 @@ for _, e in ipairs({"QUEST_ACCEPTED", "QUEST_REMOVED", "QUEST_TURNED_IN", "QUEST
     "UNIT_QUEST_LOG_CHANGED", "PLAYER_LEVEL_UP", "PLAYER_XP_UPDATE", "ZONE_CHANGED_NEW_AREA", "TAXIMAP_OPENED"}) do
     driver:RegisterEvent(e)
 end
+pcall(driver.RegisterEvent, driver, "HEARTHSTONE_BOUND")
 driver:SetScript("OnEvent", function(_, event, arg)
     if event == "ADDON_LOADED" then
         if arg == addonName then initDB() end
@@ -259,6 +294,9 @@ driver:SetScript("OnEvent", function(_, event, arg)
             end
             if new then pendingAt = A.Now() end
         end
+    elseif event == "HEARTHSTONE_BOUND" then
+        rememberBind()
+        if Q.status == "ready" then pendingAt = A.Now() end
     elseif event == "UNIT_QUEST_LOG_CHANGED" and arg ~= "player" then
         return
     else

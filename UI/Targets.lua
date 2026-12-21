@@ -184,6 +184,11 @@ end
 
 local function collectItems()
     local list = {}
+    -- the path says "hearthstone" before the current step: the stone is the first button
+    local first = Q.Steps()[1]
+    for _, ev in ipairs(first and first.before or {}) do
+        if ev.e == "hearth" and A.HearthIn() then list[1] = {id = A.HEARTHSTONE, icon = itemIcon(A.HEARTHSTONE)}; break end
+    end
     local named, fromLog = stepItems(), logItems()
     local ids, questItem = bagItemIds()
     -- the quest's own use item first, then the other usable quest items
@@ -195,7 +200,7 @@ local function collectItems()
         if #list >= MAX_ITEMS then break end
         if itemSpell(id) then
             local classID = select(6, itemInstant(id))
-            if fromLog[id] or named[id] or questItem[id] or classID == QUEST_CLASS then
+            if id ~= A.HEARTHSTONE and (fromLog[id] or named[id] or questItem[id] or classID == QUEST_CLASS) then
                 list[#list + 1] = {id = id, icon = itemIcon(id)}
             end
         end

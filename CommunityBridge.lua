@@ -75,8 +75,8 @@ function B.Available()
 end
 
 -- {{key, name, classFile, level, status, free, inGroup, mapID, quests = {id, ...}}, ...} or {}.
-function B.Matches()
-    local ok, list = call("Matches")
+local function partners(name, ...)
+    local ok, list = call(name, ...)
     local out = {}
     if not ok or type(list) ~= "table" then return out end
     for i = 1, math.min(#list, MAX_MATCHES) do
@@ -89,6 +89,14 @@ function B.Matches()
         end
     end
     return out
+end
+function B.Matches() return partners("Matches") end
+-- The same for partners who have one of these quests, also quests that are not in the own log yet. A Community without
+-- the call only knows the own log.
+function B.Holders(questIDs)
+    local share = remote()
+    if share and type(share.Holders) ~= "function" then return partners("Matches") end
+    return partners("Holders", questIDs)
 end
 
 -- {{key, memberKeys, names, coverageIDs, intersectionIDs, coverageCount, intersectionCount, availableCount,

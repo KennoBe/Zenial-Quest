@@ -106,6 +106,18 @@ NS.Labels = {
     targets = tr("Ziele", "Targets"),
     moreTargets = tr("+%d weitere", "+%d more"),
     chance = tr("%d %%", "%d%%"),
+    -- group (partners from ZENIAL Community)
+    cardGroup = tr("Gruppe", "Group"),
+    groupHints = tr("Zeigen, wer dieselben Quests hat (ZENIAL Community)", "Show who has the same quests (ZENIAL Community)"),
+    partnerGrouped = tr("in deiner Gruppe", "in your group"),
+    partnerBusy = tr("beschäftigt", "busy"),
+    partnerNear = tr("im selben Gebiet", "in the same zone"),
+    invite = tr("%s einladen", "Invite %s"),
+    whisper = tr("%s anflüstern", "Whisper %s"),
+    openCommunity = tr("In Community zeigen", "Show in Community"),
+    -- undo and instances
+    undoSkip = tr("Letztes Auslassen zurücknehmen", "Undo last skip"),
+    hideInstances = tr("Schrittfenster in Instanzen ausblenden", "Hide the step window in instances"),
 }
 local L = NS.Labels
 

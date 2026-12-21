@@ -131,6 +131,27 @@ function A.KnownTaxiNodes()
     return out
 end
 
+-- Kind of instance the character is in ("party", "raid", "pvp", "arena", ...), nil in the open world.
+function A.Instance()
+    local inside, kind = call(_G.IsInInstance)
+    if inside ~= true and inside ~= 1 then return nil end
+    return type(kind) == "string" and kind ~= "none" and kind or nil
+end
+
+-- Seconds until the hearthstone is ready (0 = ready), nil without one in the bags or when the game withholds it.
+local HEARTHSTONE = 6948
+A.HEARTHSTONE = HEARTHSTONE
+function A.HearthIn()
+    local count = call(api(C_Item, "GetItemCount"), HEARTHSTONE) or call(_G.GetItemCount, HEARTHSTONE)
+    if type(_G.issecretvalue) == "function" and _G.issecretvalue(count) then return nil end
+    if not num(count) or count < 1 then return nil end
+    local start, duration = call(api(C_Container, "GetItemCooldown"), HEARTHSTONE)
+    if start == nil then start, duration = call(_G.GetItemCooldown, HEARTHSTONE) end
+    if type(_G.issecretvalue) == "function" and (_G.issecretvalue(start) or _G.issecretvalue(duration)) then return nil end
+    if not num(start) or not num(duration) or duration <= 1.5 then return 0 end      -- 1.5 s: the global cooldown
+    return math.max(0, start + duration - A.Now())
+end
+
 -- Title in the client's language, if the client knows the quest (also for turned-in quests).
 -- A value the game withholds (instances, combat): it must not be compared or concatenated.
 local function secret(value)

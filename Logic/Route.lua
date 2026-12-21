@@ -14,6 +14,7 @@ local _, NS = ...
 --          classQuests (default true), skipQuests = {[qid] = true}, skipSteps = {[step key] = true},
 --          order = saved list of step keys or nil, yield = function or nil, state = state}
 -- state = {level, xp, mapID, x, y (0..1 on that map), completed = {[qid] = true}, nodes = {[node id] = true},
+--          bind = inn npc id of the hearthstone or nil, hearthIn = seconds until it is ready or nil,
 --          log = {[qid] = {complete = bool, objectives = {{type = "monster" | "item" | "object" | "event" | "log",
 --          done = number, need = number, finished = bool}, ...}}}}
 --
@@ -266,7 +267,7 @@ function Route:_setState()
     local remaining, done = self:_progress()
     self.done = done
     self.planner:SetState({x = x, y = y, level = st.level or 1, xp = st.xp or 0, accepted = accepted,
-        remaining = remaining, nodes = st.nodes})
+        remaining = remaining, nodes = st.nodes, bind = st.bind, hearthIn = st.hearthIn})
 end
 
 -- Task ids of a list of step keys, without unknown, duplicate or finished ones.

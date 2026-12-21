@@ -71,6 +71,8 @@ local function items()
         list[1] = {kind = "text", text = L.pathEmpty}
     else
         list[1] = headItem(Q.route, steps)
+        local card = NS.Group.Card()                         -- one line, for elite, group and dungeon quests only
+        if card then list[2] = {kind = "partners", card = card, step = steps[card.index]} end
     end
     -- a step without a place stays in the zone before it; the zone header counts the steps up to the next change
     local zone, zoneItem
@@ -170,6 +172,14 @@ local function fill(row, item, width)
         row.time:SetText(item.band); Th.Font(row.time, "heading", "gold"); row.time:SetHeight(18)
         put(row.detail, row, 12, 26, 12)
         row.detail:SetText(item.meta); Th.Font(row.detail, "caption", "textSoft")
+    elseif kind == "partners" then
+        row.qid, row.step = item.card.quest, item.step
+        put(row.title, row, 12, 4, 12)
+        row.title:SetText(Tx.QuestName(item.card.quest))
+        local names = {}
+        for i = 1, math.min(3, #item.card.partners) do names[i] = NS.Group.Line(item.card.partners[i]) end
+        put(row.detail, row, 12, 20, 12)
+        row.detail:SetText(table.concat(names, "; ")); Th.Font(row.detail, "caption", "accentBlue")
     elseif kind == "zone" then
         flat, section, height = true, true, ZONE_H
         put(row.title, row, 12, 8, 80)
@@ -280,6 +290,9 @@ function UI.TogglePath()
     if v.frame:IsShown() then v:Close() else v:Open("path") end
 end
 
+function UI.RefreshPath()
+    if view and view.frame:IsShown() and view:CurrentPage() == "path" then layout() end
+end
 Q.OnChange(function()
     if view and view.frame:IsShown() and view:CurrentPage() == "path" then layout() end
 end)

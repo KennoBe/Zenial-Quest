@@ -240,6 +240,13 @@ function World:PosOnMap(mapID, x, y)
     return wx, wy, self.data.zones[z].c, z
 end
 
+-- World yards and zone of a place of the data set (index into data.places).
+function World:PlacePos(pidx)
+    local p = self.places[pidx]
+    if not p then return nil end
+    return p[PL_WX], p[PL_WY], p[PL_Z]
+end
+
 -- Continent of a site (zone of the data set), nil when unknown.
 function World:Continent(zone)
     local rec = self.data.zones[zone]

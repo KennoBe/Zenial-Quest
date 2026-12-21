@@ -242,7 +242,8 @@ function Route:_progress()
             local map = objectiveMap(quest, entry)
             for i, task in ipairs(quest.objs) do
                 local o = map and map[i]
-                if entry.complete or (o and o.finished) then
+                -- done: the game says so, or the count is full (a "speak to" objective can show 1/1 without the flag)
+                if entry.complete or (o and (o.finished or (o.need and o.need > 0 and o.done and o.done >= o.need))) then
                     done[task.id] = true
                 elseif o and o.need and o.done then
                     remaining[task.id] = math.max(0, o.need - o.done)

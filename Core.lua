@@ -1,0 +1,254 @@
+local addonName, NS = ...
+-- ZENIAL Quest: saved data, events and the background work. The interface reads NS.Quest (Q) and registers with
+-- Q.OnChange; it never calls the planner itself.
+--
+-- Q.status        "loading" | "planning" | "ready" | "nodata" (no data for the faction) | "nostart" (no start path
+--                 for the race, e.g. Skyborne) | "error"
+-- Q.route         the Route (Logic/Route.lua) once planned: route.steps, route.offPath, route.seconds
+-- Q.Steps(), Q.Current(), Q.OffPath()
+-- Q.Option(key) / Q.SetOption(key, value)   goal ("schnell" | "komplett"), dungeons, elite, classQuests
+-- Q.SkipQuest(qid), Q.SkipStep(key), Q.Unskip(qid or key), Q.ResetSkips(), Q.IsSkipped(qid or key)
+-- Q.OnChange(fn)  fn(reason) after every change of the path or the state ("plan", "update", "improve", "status")
+-- Background work runs in a coroutine with at most SLICE_MS per frame; improving waits outside combat.
+local Q = {}
+NS.Quest = Q
+local A = NS.Adapter
+
+Q.SLICE_MS = 4
+Q.IMPROVE_PASSES = 2
+Q.UPDATE_DELAY = 0.4        -- quest log events come in bursts: read the log once after the last one
+
+local DEFAULTS = {goal = "schnell", dungeons = false, elite = false, classQuests = true}
+
+Q.status = "loading"
+local listeners = {}
+
+function Q.OnChange(fn) listeners[#listeners + 1] = fn end
+local function notify(reason)
+    for _, fn in ipairs(listeners) do
+        local ok, err = pcall(fn, reason)
+        if not ok and not Q.reported then Q.reported = true; A.Print(tostring(err)) end
+    end
+end
+
+local function setStatus(status)
+    if Q.status ~= status then Q.status = status; notify("status") end
+end
+
+-- ------------------------------------------------------------------ saved data
+local function initDB()
+    if type(ZenialQuestDB) ~= "table" then ZenialQuestDB = {} end
+    local db = ZenialQuestDB
+    db.settings = type(db.settings) == "table" and db.settings or {}
+    for k, v in pairs(DEFAULTS) do
+        if db.settings[k] == nil then db.settings[k] = v end
+    end
+    db.chars = type(db.chars) == "table" and db.chars or {}
+    db.ui = type(db.ui) == "table" and db.ui or {}
+    local key = A.CharacterKey()
+    local char = type(db.chars[key]) == "table" and db.chars[key] or {}
+    db.chars[key] = char
+    char.skipQuests = type(char.skipQuests) == "table" and char.skipQuests or {}
+    char.skipSteps = type(char.skipSteps) == "table" and char.skipSteps or {}
+    char.nodes = type(char.nodes) == "table" and char.nodes or {}
+    Q.db, Q.char = db, char
+end
+
+function Q.Option(key) return Q.db and Q.db.settings[key] end
+
+-- The saved order belongs to one goal, one set of switches and one data revision.
+local function orderTag(data)
+    local s = Q.db.settings
+    return table.concat({tostring(s.goal), tostring(s.dungeons), tostring(s.elite), tostring(s.classQuests),
+        tostring(data and data.revision)}, "|")
+end
+
+-- ------------------------------------------------------------------ state of the game
+local function readState(extraCompleted)
+    local p = A.Player()
+    local mapID, x, y = A.Position()
+    local completed = A.Completed()
+    for qid in pairs(extraCompleted or {}) do completed[qid] = true end
+    local log = A.Log()
+    for qid in pairs(completed) do log[qid] = nil end
+    return {level = p.level, xp = p.xp, mapID = mapID, x = x, y = y, completed = completed, log = log,
+        nodes = Q.char.nodes}, p
+end
+
+-- ------------------------------------------------------------------ background work
+local job, jobKind, wanted
+local sliceStart = 0
+local function slice()
+    if A.Clock() - sliceStart >= Q.SLICE_MS then coroutine.yield() end
+end
+
+local runner = CreateFrame("Frame")
+local function start(kind, fn)
+    job, jobKind = coroutine.create(fn), kind
+    runner:Show()
+end
+
+-- Asks for work; a full plan replaces a pending update, both replace an improvement.
+local RANK = {improve = 1, update = 2, plan = 3}
+local function want(kind)
+    if not wanted or RANK[kind] > RANK[wanted] then wanted = kind end
+    runner:Show()
+end
+Q.Want = want
+
+local turnedIn = {}           -- turned in this session, before GetAllCompletedQuestIDs knows it
+
+local function planJob()
+    local state, p = readState(turnedIn)
+    local data = p.faction and NS.Data and NS.Data[p.faction]
+    if not data then setStatus("nodata"); return end
+    if not NS.Route.FindStart(p.faction, p.race) then setStatus("nostart"); return end
+    setStatus("planning")
+    local tag = orderTag(data)
+    local s = Q.db.settings
+    local route = NS.Route.New({faction = p.faction, race = p.race, class = p.class, goal = s.goal,
+        dungeons = s.dungeons, elite = s.elite, classQuests = s.classQuests,
+        skipQuests = Q.char.skipQuests, skipSteps = Q.char.skipSteps,
+        order = Q.char.orderTag == tag and Q.char.order or nil, yield = slice, state = state})
+    route:Plan()
+    Q.route = route
+    Q.char.order, Q.char.orderTag = route:Keys(), tag
+    Q.improved = false
+    setStatus("ready")
+    notify("plan")
+end
+
+local function updateJob()
+    if not Q.route then return planJob() end
+    local state = readState(turnedIn)
+    Q.route:Update(state)
+    Q.char.order = Q.route:Keys()
+    notify("update")
+    if Q.route.rebuild then want("plan") end
+end
+
+local function improveJob()
+    if not Q.route or Q.improved then return end
+    if Q.route:Improve(Q.IMPROVE_PASSES) then
+        Q.char.order = Q.route:Keys()
+        notify("improve")
+    end
+    Q.improved = true
+end
+
+local JOBS = {plan = planJob, update = updateJob, improve = improveJob}
+
+runner:Hide()
+runner:SetScript("OnUpdate", function(self)
+    if not job then
+        if not wanted then
+            if Q.route and not Q.improved and Q.status == "ready" and not A.Combat() then
+                wanted = "improve"
+            else
+                self:Hide()
+                return
+            end
+        end
+        if wanted == "improve" and A.Combat() then return end
+        local kind = wanted
+        wanted = nil
+        start(kind, JOBS[kind])
+    end
+    if jobKind == "improve" and wanted then                     -- the path has to follow the game first
+        job = nil
+        return
+    end
+    if jobKind == "improve" and A.Combat() then return end      -- waits for the end of the fight
+    sliceStart = A.Clock()
+    local ok, err = coroutine.resume(job)
+    if not ok then
+        job = nil
+        setStatus("error")
+        if not Q.reported then Q.reported = true; A.Print(tostring(err)) end
+        return
+    end
+    if coroutine.status(job) == "dead" then job = nil end      -- a request that came meanwhile runs next frame
+end)
+
+-- ------------------------------------------------------------------ queries
+function Q.Steps() return Q.route and Q.route.steps or {} end
+function Q.Current() return Q.route and Q.route.steps[1] or nil end
+function Q.OffPath() return Q.route and Q.route.offPath or {} end
+function Q.Data()
+    local p = A.Player()
+    return p.faction and NS.Data and NS.Data[p.faction] or nil
+end
+
+-- ------------------------------------------------------------------ changes by the player
+function Q.SetOption(key, value)
+    if DEFAULTS[key] == nil or Q.db.settings[key] == value then return end
+    Q.db.settings[key] = value
+    want("plan")
+end
+
+function Q.IsSkipped(what)
+    if type(what) == "number" then return Q.char.skipQuests[what] == true end
+    return Q.char.skipSteps[what] == true
+end
+
+function Q.SkipQuest(qid) Q.char.skipQuests[qid] = true; want("plan") end
+function Q.SkipStep(key)
+    local qid, kind = NS.Route.ParseKey(key)
+    if kind == "A" or kind == "T" then return Q.SkipQuest(qid) end   -- without accept or turn-in the quest is gone
+    Q.char.skipSteps[key] = true
+    want("plan")
+end
+function Q.Unskip(what)
+    if type(what) == "number" then Q.char.skipQuests[what] = nil else Q.char.skipSteps[what] = nil end
+    want("plan")
+end
+function Q.ResetSkips()
+    Q.char.skipQuests, Q.char.skipSteps = {}, {}
+    want("plan")
+end
+
+-- ------------------------------------------------------------------ events
+local driver = CreateFrame("Frame")
+local pendingAt
+driver:RegisterEvent("ADDON_LOADED")
+driver:RegisterEvent("PLAYER_LOGIN")
+for _, e in ipairs({"QUEST_ACCEPTED", "QUEST_REMOVED", "QUEST_TURNED_IN", "QUEST_LOG_UPDATE", "QUEST_WATCH_UPDATE",
+    "UNIT_QUEST_LOG_CHANGED", "PLAYER_LEVEL_UP", "PLAYER_XP_UPDATE", "ZONE_CHANGED_NEW_AREA", "TAXIMAP_OPENED"}) do
+    driver:RegisterEvent(e)
+end
+driver:SetScript("OnEvent", function(_, event, arg)
+    if event == "ADDON_LOADED" then
+        if arg == addonName then initDB() end
+        return
+    end
+    if not Q.db then return end
+    if event == "PLAYER_LOGIN" then
+        want("plan")
+    elseif event == "TAXIMAP_OPENED" then
+        local known = A.KnownTaxiNodes()
+        if known then
+            local new = false
+            for node in pairs(known) do
+                if not Q.char.nodes[node] then Q.char.nodes[node] = true; new = true end
+            end
+            if new then pendingAt = A.Now() end
+        end
+    elseif event == "UNIT_QUEST_LOG_CHANGED" and arg ~= "player" then
+        return
+    else
+        if event == "QUEST_TURNED_IN" and type(arg) == "number" then turnedIn[arg] = true end
+        if Q.status == "ready" or Q.status == "planning" then pendingAt = A.Now() end
+    end
+end)
+-- the update after a burst of events
+driver:SetScript("OnUpdate", function()
+    if pendingAt and A.Now() - pendingAt >= Q.UPDATE_DELAY then
+        pendingAt = nil
+        want("update")
+    end
+end)
+
+SLASH_ZENIALQUEST1 = "/zq"
+SlashCmdList.ZENIALQUEST = function()
+    if NS.UI and NS.UI.TogglePath then NS.UI.TogglePath() end
+end

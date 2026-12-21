@@ -1,0 +1,164 @@
+local _, NS = ...
+-- German and English text. The client language only picks the text; no logic depends on it. Names come from the
+-- client where it knows them (quest titles, NPCs it has seen), else from the data set in the client's language.
+local function isGerman() return type(GetLocale) == "function" and GetLocale() == "deDE" end
+function NS.Text(de, en) return isGerman() and de or en end
+local tr = NS.Text
+
+NS.Labels = {
+    title = "ZENIAL Quest",
+    accept = tr("Annehmen", "Accept"),
+    turnin = tr("Abgeben", "Turn in"),
+    kill = tr("Töten", "Kill"),
+    collect = tr("Sammeln", "Collect"),
+    use = tr("Benutzen", "Use"),
+    talk = tr("Ansprechen", "Talk to"),
+    explore = tr("Aufsuchen", "Go to"),
+    startItem = tr("Gegenstand finden", "Find item"),
+    at = tr("bei %s", "at %s"),
+    grind = tr("Gegner töten bis Stufe %d", "Kill enemies until level %d"),
+    grindAt = tr("%s, etwa %d", "%s, about %d"),
+    gap = tr("Stufe %d fehlt: hier passt kein Gegner", "Level %d missing: no enemy fits here"),
+    fly = tr("Fliegen: %s nach %s", "Fly: %s to %s"),
+    hearth = tr("Ruhestein: %s", "Hearthstone: %s"),
+    flightpoint = tr("Flugpunkt: %s", "Flight point: %s"),
+    bind = tr("Ruhestein setzen: %s", "Set hearthstone: %s"),
+    onTheWay = tr("nebenbei", "on the way"),
+    yards = tr("%d m", "%d yd"),
+    level = tr("Stufe %d", "Level %d"),
+    steps = tr("%d Schritte", "%d steps"),
+    -- states
+    planning = tr("Pfad wird berechnet …", "Working out the path …"),
+    nodata = tr("Keine Questdaten für diese Fraktion.", "No quest data for this faction."),
+    nostart = tr("Für dieses Volk gibt es noch keinen Pfad.", "No path for this race yet."),
+    error = tr("Der Pfad konnte nicht berechnet werden.", "The path could not be worked out."),
+    done = tr("Alles im Gebiet erledigt.", "Everything in the region is done."),
+    -- settings
+    goal = tr("Ziel", "Goal"),
+    goalFast = tr("Schnell leveln", "Level fast"),
+    goalAll = tr("Alle Quests", "All quests"),
+    dungeons = tr("Dungeon-Quests", "Dungeon quests"),
+    elite = tr("Gruppenquests", "Group quests"),
+    classQuests = tr("Klassenquests", "Class quests"),
+    skip = tr("Auslassen", "Leave out"),
+    unskip = tr("Wieder aufnehmen", "Take back"),
+    resetSkips = tr("Ausgelassenes zurücksetzen", "Reset left-out quests"),
+    waypoint = tr("Wegpunkt", "Waypoint"),
+    path = tr("Pfad", "Path"),
+    offPath = tr("Nicht im Pfad", "Not in the path"),
+}
+local L = NS.Labels
+
+-- Why a quest is not in the path: code (Route offPath / World skipCode) -> text.
+local REASONS = {
+    level = tr("später (Queststufe %d)", "later (quest level %d)"),
+    dungeon = tr("Dungeon-Quest", "Dungeon quest"),
+    elite = tr("Gruppenquest", "Group quest"),
+    prereq = tr("Vorquest fehlt: %s", "Needs %s first"),
+    parent = tr("gehört zu %s", "part of %s"),
+    excl = tr("geht nicht zusammen mit %s", "not together with %s"),
+    outside = tr("führt aus dem Gebiet", "leads out of the region"),
+    objective = tr("Ziel lässt sich nicht planen", "Objective cannot be planned"),
+    slow = tr("langsamer als Gegner töten", "slower than killing enemies"),
+    skipped = tr("ausgelassen", "left out"),
+    region = tr("außerhalb des Gebiets", "outside the region"),
+}
+
+local T = {}
+NS.Texts = T
+
+local function dataName(rec)
+    if not rec then return nil end
+    if isGerman() and rec.de and rec.de ~= "" then return rec.de end
+    return rec.n
+end
+
+function T.QuestName(qid)
+    local title = NS.Adapter.QuestTitle(qid)
+    if title then return title end
+    local data = NS.Quest.Data()
+    return dataName(data and data.quests[qid]) or ("#" .. qid)
+end
+
+function T.QuestLink(qid)
+    local data = NS.Quest.Data()
+    local rec = data and data.quests[qid]
+    return NS.Adapter.QuestLink(qid, rec and rec.l or 0, T.QuestName(qid))
+end
+
+-- Name of a target {"n" | "o" | "i", id}.
+function T.TargetName(target)
+    if not target then return nil end
+    local kind, id = target[1], target[2]
+    if kind == "n" then
+        local cached = NS.Adapter.NpcName(id)
+        if cached then return cached end
+    end
+    local data = NS.Quest.Data()
+    if not data then return nil end
+    local list = kind == "n" and data.npcs or (kind == "o" and data.objects or data.items)
+    return dataName(list and list[id])
+end
+
+-- Headline of a step: verb and quest (accept, turn in) or verb and target (objectives).
+function T.StepTitle(step)
+    local task = step.task
+    if step.kind == "A" then
+        if task.unit == "item" then return L.startItem .. ": " .. (T.TargetName(task.target) or T.QuestName(step.quest)) end
+        return L.accept .. ": " .. T.QuestName(step.quest)
+    elseif step.kind == "T" then
+        return L.turnin .. ": " .. T.QuestName(step.quest)
+    end
+    local verb = ({kill = L.kill, item = L.collect, object = L.use, use = L.use, explore = L.explore})[task.unit] or L.use
+    local name = T.TargetName(task.target) or T.QuestName(step.quest)
+    local text = verb .. ": " .. name
+    if step.need and step.need > 1 then text = text .. string.format(" %d/%d", step.have or 0, step.need) end
+    return text
+end
+
+-- Second line: who (accept, turn in) or which quest (objectives).
+function T.StepDetail(step)
+    if step.kind == "O" then return T.QuestName(step.quest) end
+    local who = step.site and step.site.who
+    local name = who and T.TargetName(who)
+    return name and string.format(L.at, name) or nil
+end
+
+local function flightName(service)
+    local data = NS.Quest.Data()
+    local rec = service and data and data.travel.nodes[service.node]
+    local name = dataName(rec) or (service and service.name) or "?"
+    return (string.match(name, "^[^,]*"))
+end
+
+-- Text of an event before a step (Route step.before), or nil for events that need no line.
+function T.EventText(ev)
+    if ev.e == "grind" then
+        if ev.gap then return string.format(L.gap, ev.to) end
+        local text = string.format(L.grind, ev.to)
+        if ev.mob then
+            local mob = T.TargetName({"n", tonumber(string.sub(ev.mob, 2))})
+            if mob then text = text .. " (" .. string.format(L.grindAt, mob, math.floor((ev.kills or 0) + 0.5)) .. ")" end
+        end
+        return text
+    elseif ev.e == "travel" and ev.flight then
+        return string.format(L.fly, flightName(ev.flight[1]), flightName(ev.flight[2]))
+    elseif ev.e == "hearth" then
+        return string.format(L.hearth, T.TargetName({"n", ev.to.npc}) or ev.to.name)
+    elseif ev.e == "flightpoint" then
+        return string.format(L.flightpoint, flightName(ev.who))
+    elseif ev.e == "bind" then
+        return string.format(L.bind, T.TargetName({"n", ev.who.npc}) or ev.who.name)
+    end
+    return nil
+end
+
+-- Why a quest is not in the path ({quest, code, arg} of Route offPath).
+function T.ReasonText(off)
+    local text = REASONS[off.code] or off.code
+    if off.code == "level" then return string.format(text, off.arg or 0) end
+    if off.code == "prereq" or off.code == "parent" or off.code == "excl" then
+        return string.format(text, off.arg and T.QuestName(off.arg) or "?")
+    end
+    return text
+end

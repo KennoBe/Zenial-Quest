@@ -98,6 +98,12 @@ end
 function Route:_progress()
     local world, log = self.world, self.state.log or {}
     local remaining, done = {}, {}
+    for qid in pairs(self.state.completed or {}) do           -- turned in after the world was built
+        local quest = world.quests[qid]
+        if quest then
+            for _, task in ipairs(quest.tasks) do done[task.id] = true end
+        end
+    end
     for qid, entry in pairs(log) do
         local quest = world.quests[qid]
         if quest then
@@ -237,14 +243,18 @@ function Route:Plan()
 end
 
 -- New state, same world. Puts in quests that are new in the log; returns true when the order changed.
--- self.rebuild becomes true when a quest was turned in since the world was built: follow-up quests and exclusions
--- then need a new world (the caller runs Plan again in the background).
+-- self.rebuild becomes true when a quest was turned in since the world was built that the world cannot follow by
+-- itself: one outside the region (it may open quests the world struck) or one with exclusive partners. The caller
+-- then runs Plan again in the background. Follow-up quests inside the region are in the world already.
 function Route:Update(state)
     local old = self.worldCompleted or {}
     self.state = state
     local log = state.log or {}
     for qid in pairs(state.completed or {}) do
-        if not old[qid] then self.rebuild = true end
+        if not old[qid] then
+            local quest = self.world.quests[qid]
+            if not quest or (quest.excl and #quest.excl > 0) then self.rebuild = true end
+        end
     end
     local unknown = false
     for qid in pairs(log) do

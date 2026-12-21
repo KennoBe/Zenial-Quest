@@ -1,0 +1,31 @@
+## Interface: 16001
+## Title: ZENIAL Quest
+## Notes: Levelling path computed from the quest data: next step, map line, quests left out and why
+## Notes-deDE: Levelpfad aus den Questdaten: nächster Schritt, Linie auf der Karte, ausgelassene Quests mit Grund
+## Author: ZENIAL
+## Version: 0.1.0-alpha.1
+## SavedVariables: ZenialQuestDB, ZenialMinimapDB
+## IconTexture: Interface\AddOns\ZenialQuest\Media\Icon.tga
+## X-License: GPL-3.0
+
+Locale.lua
+Adapter.lua
+Data\Horde.lua
+Data\Alliance.lua
+Data\StartPaths.lua
+Logic\World.lua
+Logic\Planner.lua
+Logic\Route.lua
+Core.lua
+Theme.lua
+ThemeTokens.lua
+ThemeSkin.lua
+ThemeKit.lua
+Form.lua
+Window.lua
+UI\StepBar.lua
+UI\PathWindow.lua
+UI\Settings.lua
+UI\MapLine.lua
+Launcher.lua
+LauncherSpec.lua

@@ -5,7 +5,10 @@
 -- travel (flight, inns) is the JSON index + 1, so places[index] works directly.
 -- Compact: unused fields left out; a place is an array {z,x,y,wx,wy,s,n,r,lv,el,d} (s flat: key,count,...);
 -- an objective's id is the number only; yield lists y are flat {key,yield,key,yield,...}. See slim() in the tool.
+-- Only the character's own faction is loaded (about 14 MB each); without a client (tests) both are.
 local _, NS = ...
+local faction = type(UnitFactionGroup) == "function" and UnitFactionGroup("player") or nil
+if faction == "Horde" then return end
 NS.Data = NS.Data or {}
 NS.Data.A = {schema=1,game="1.60.1.71542",faction="A",revision="a70adfd7ac5446de"}
 local D = NS.Data.A

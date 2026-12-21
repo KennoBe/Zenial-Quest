@@ -19,6 +19,8 @@ local _, NS = ...
 -- world.skipCode[qid] = {code, other quest id or level} for the interface: "level", "dungeon", "elite", "prereq",
 -- "parent", "excl", "outside", "objective".
 -- Yields are keyed by the source key of the data ("n123"); site.comp is an array of {key, kind, id, count}.
+-- For the interface: task.target = {"n" | "o" | "i", id} (what an objective or an item start is about) and
+-- site.who = {"n" | "o", id} (the NPC or object of an accept or turn-in site).
 -- Values the data lacks are estimated and listed in world.assumptions (xp, count, yield, talk: {{quest id, text}}).
 local W = {}
 NS.World = W
@@ -345,6 +347,7 @@ function World:_singleSites(entries)
             for _, pidx in ipairs(ent[3]) do
                 if self:_inside(pidx) then
                     local sid = self:_simpleSite(pidx, text, ent[1] == "n" and "npc" or "obj")
+                    self.sites[sid].who = self.sites[sid].who or {ent[1], ent[2]}   -- for the interface
                     local present = false
                     for _, have in ipairs(ids) do
                         if have == sid then present = true; break end
@@ -530,6 +533,7 @@ function World:_makeQuest(qid, rec, children)
                 end
                 if #ids > 0 then
                     acc.sites, acc.need, acc.unit = ids, 1.0, "item"
+                    acc.target = {"i", ent[2]}
                     acc.text = "Gegenstand finden: " .. self:ItemName(ent[2])
                     acc.yields = self:_yields(ent[4] or {}, ids, nil)
                     break
@@ -648,6 +652,9 @@ function World:_objective(quest, o)
     if #inside == 0 then return nil, string.format("führt aus dem Gebiet (%s)", tostring(text)), "outside" end
     local t = newTask("O", quest)
     t.unit, t.text = unit, text
+    if ident and unit ~= "explore" then                              -- what the interface names: creature, object, item
+        t.target = {(typ == "object") and "o" or ((typ == "item") and "i" or "n"), ident}
+    end
     if unit == "explore" then
         t.need = 1.0
         for i = 1, math.min(3, #inside) do t.sites[i] = self:_areaSite(inside[i], text) end

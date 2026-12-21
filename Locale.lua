@@ -91,6 +91,21 @@ NS.Labels = {
     -- minimap path and tooltip lines
     showMiniMap = tr("Pfad auf der Minikarte", "Path on the minimap"),
     showTooltips = tr("Questzeilen in Tooltips", "Quest lines in tooltips"),
+    -- step window (thread design)
+    levelBand = tr("Stufe %d bis %d", "Level %d to %d"),
+    xpLeft = tr("noch %s EP", "%s XP to go"),
+    xpGainMany = tr("die nächsten %d Schritte bringen %d %%", "the next %d steps bring %d%%"),
+    xpGainOne = tr("der nächste Schritt bringt %d %%", "the next step brings %d%%"),
+    forQuest = tr("%s für %s", "%s for %s"),
+    countOf = tr("%d von %d", "%d of %d"),
+    moreStepsMany = tr("%d weitere Schritte bis Stufe %d, %s", "%d more steps to level %d, %s"),
+    moreStepsOne = tr("%d weiterer Schritt bis Stufe %d, %s", "%d more step to level %d, %s"),
+    aboutMinutes = tr("etwa %d Minuten", "about %d minutes"),
+    aboutMinute = tr("etwa eine Minute", "about a minute"),
+    dropsFrom = tr("Droppt bei", "Drops from"),
+    targets = tr("Ziele", "Targets"),
+    moreTargets = tr("+%d weitere", "+%d more"),
+    chance = tr("%d %%", "%d%%"),
 }
 local L = NS.Labels
 
@@ -174,6 +189,26 @@ function T.StepTitle(step)
     local text = verb .. ": " .. name
     if step.need and step.need > 1 then text = text .. string.format(" %d/%d", step.have or 0, step.need) end
     return text
+end
+
+-- A step as verb and name: "Collect", "Dark Wolf" (the quest is not part of it); a travel step has no verb.
+function T.StepParts(step)
+    local task = step.task
+    if step.kind == "R" then return nil, T.StepTitle(step) end
+    if step.kind == "A" then
+        if task.unit == "item" then return L.startItem, T.TargetName(task.target) or T.QuestName(step.quest) end
+        return L.accept, T.QuestName(step.quest)
+    elseif step.kind == "T" then
+        return L.turnin, T.QuestName(step.quest)
+    end
+    local verb = ({kill = L.kill, item = L.collect, object = L.use, use = L.use, explore = L.explore})[task.unit] or L.use
+    return verb, T.TargetName(task.target) or T.QuestName(step.quest)
+end
+
+-- Small line over the name on the current step's card: the verb, and for an objective "verb for quest".
+function T.StepLead(step, verb)
+    if verb and step.kind == "O" and step.quest then return string.format(L.forQuest, verb, T.QuestName(step.quest)) end
+    return verb or ""
 end
 
 -- Second line: who (accept, turn in) or which quest (objectives).

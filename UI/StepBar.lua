@@ -1,26 +1,36 @@
 local _, NS = ...
--- The step window: zone and level band on top, the current step as a card (where it is, every objective of the quest
--- with its state), then the next steps as separated rows. The size is the player's (grip bottom right, saved); the
--- number of next steps follows the height. It only reads NS.Quest; the Blizzard quest tracker is not touched. The
--- helpers for hover, click and the right-click menu (UI.StepTooltip, UI.StepClick, UI.StepMenu) are shared with the
--- path window and the map line.
+-- The step window ("thread" design): the zone, the level band and an experience bar on top; under it a thread runs
+-- down the left side with one node per step. The current step is a card on the thread (verb and quest, the name of the
+-- goal, distance, the target strip of UI/Targets.lua at a fixed place inside the card, the progress of the objective,
+-- the other objectives of the quest), the next steps are rows on the thread, a last line counts the steps up to the next
+-- level. The size is the player's (grip bottom right, saved); the number of next steps follows the height. It only reads
+-- NS.Quest; the Blizzard quest tracker is not touched. The helpers for hover, click and the right-click menu
+-- (UI.StepTooltip, UI.StepClick, UI.StepMenu) are shared with the path window and the map line.
 local Q, L, Tx, A = NS.Quest, NS.Labels, NS.Texts, NS.Adapter
 local Th, K = NS.Theme, NS.Kit
 local UI = NS.UI or {}
 NS.UI = UI
 
-local WIDTH_DEFAULT, WIDTH_MIN, WIDTH_MAX = 330, 280, 520
-local HEIGHT_MIN, HEIGHT_MAX = 160, 700
+local WIDTH_DEFAULT, WIDTH_MIN, WIDTH_MAX = 392, 340, 560
+local HEIGHT_MIN, HEIGHT_MAX = 160, 760
 local DEFAULT_ROWS, MAX_ROWS = 4, 12     -- next steps without a saved height / at most
-local HEADER_H, ROW_H, LINE_H, EVENT_H = 28, 36, 18, 14
-local CARD_X, CARD_Y = 8, 4              -- margin of the current-step card inside the window
+local TOP_H, HEAD_H = 30, 62             -- the zone line with the buttons; the whole head with the experience bar
+local ROW_H, LINE_H, EVENT_H, FOOT_H = 46, 20, 14, 24
+local THREAD_X, LEFT_X, RIGHT_X = 22, 40, 14   -- the thread (centre), the text column, the right margin
+local NODE_CUR, NODE_ROW = 18, 10        -- node sizes: the current step, a next step
+local NODE_CUR_Y, NODE_ROW_Y = 28, 16    -- node centre under the top of the card / of a row
+local STRIP_Y = 52                       -- the target strip starts here in the card, whatever the card shows
 local BOTTOM, GRIP_SIZE = 14, 12         -- room under the last line: the resize grip sits in it, never on the content
-local TEXT_L, TEXT_R = 13, 10            -- card texts: left (border, stripe, padding) and right edge
+local TEXT_L, TEXT_R = LEFT_X, RIGHT_X   -- card texts: left and right edge
 local COUNT_W, BAR_W = 34, 48            -- objective counter and bar at the right of a line
+local MAIN_COUNT_W, MAIN_H, SEG_GAP, MAX_SEGMENTS = 64, 8, 4, 10   -- main progress: counter, height, segments
+local ITEM_ICON, TIME_W = 20, 48         -- use item symbol and time at the right of a next step
 local MAX_OBJECTIVES, MAX_EVENTS = 6, 2
+local TOP_BTNS = 100                     -- the four buttons at the right of the zone line
 local GRIP = "Interface\\AddOns\\ZenialQuest\\Media\\ResizeGrip.tga"
 local FADE = 0.15                    -- the only motion: the new current step fades in
 local TICK = 0.25                    -- distance and arrow: a few times per second, not every frame
+local SLOW_TICK = 1                    -- distances of the target rows
 
 local bar                            -- built on the first change
 
@@ -32,12 +42,28 @@ end
 
 local function colored(key, text) return "|cff" .. Th.PaletteHex(key) .. text .. "|r" end
 
--- Verb as it is, the name after the first colon in blue (styling only, nothing depends on the text).
-local function titleText(step)
-    local title = Tx.StepTitle(step)
-    local head, rest = string.match(title, "^(.-: )(.+)$")
-    if not head then return title end
-    return head .. colored("accentBlue", rest)
+-- Title of a next step: the verb dimmed, then the name and the count of the objective (styling only).
+local function rowTitle(step)
+    local verb, name = Tx.StepParts(step)
+    local count = (step.need and step.need > 1) and string.format(" %d/%d", step.have or 0, step.need) or ""
+    return (verb and (colored("dim", verb) .. " ") or "") .. name .. count
+end
+
+-- Number with a thousands separator (the game's own function when it has one).
+local function thousands(n)
+    n = math.floor(n + 0.5)
+    if type(_G.BreakUpLargeNumbers) == "function" then
+        local ok, text = pcall(_G.BreakUpLargeNumbers, n)
+        if ok and type(text) == "string" then return text end
+    end
+    local sep = NS.Text(".", ",")
+    local text = tostring(n)
+    while true do
+        local replaced, found = text:gsub("^(-?%d+)(%d%d%d)", "%1" .. sep .. "%2")
+        text = replaced
+        if found == 0 then break end
+    end
+    return text
 end
 
 local function clock(seconds)
@@ -187,7 +213,7 @@ local function windowWidth()
     return type(w) == "number" and clamp(w, WIDTH_MIN, WIDTH_MAX) or WIDTH_DEFAULT
 end
 
--- Room under the header for the action strip (UI/Targets.lua, its own frame placed over this window).
+-- Room in the card for the target strip (UI/Targets.lua, its own frame placed over this window).
 local function stripHeight()
     local strip = UI.ActionStrip
     local h = type(strip) == "table" and type(strip.Height) == "function" and strip.Height()
@@ -198,7 +224,7 @@ local function placeStrip()
     local strip = UI.ActionStrip
     if type(strip) ~= "table" then return end
     if bar and not strip.attached and type(strip.Attach) == "function" then   -- once, when the window exists
-        strip.headerOffset = HEADER_H
+        strip.headerOffset, strip.leftOffset, strip.rightOffset = HEAD_H + STRIP_Y, LEFT_X, RIGHT_X   -- fixed in the card
         strip.attached = true
         pcall(strip.Attach, bar)
     end
@@ -249,7 +275,7 @@ end
 -- A one-line text; the caller anchors it (left edge, optional right inset).
 local function text(parent, role, key, justify)
     local fs = K.Text(parent, "", role, key)
-    fs:SetHeight(role == "body" and 16 or 14)
+    fs:SetHeight(role == "title" and 20 or (role == "body" and 16 or 14))
     fs:SetWordWrap(false); fs:SetJustifyH(justify or "LEFT")
     return fs
 end
@@ -258,6 +284,17 @@ local function put(fs, parent, x, y, right)
     fs:ClearAllPoints()
     fs:SetPoint("TOPLEFT", parent, "TOPLEFT", x, -y)
     if right then fs:SetPoint("TOPRIGHT", parent, "TOPRIGHT", -right, -y) end
+end
+
+-- A round node on the thread: a ring and a dot inside it. :SetY(y) puts the centre y pixels under the parent's top.
+local function node(parent, size, ringKey, innerKey)
+    local n = {}
+    n.ring = K.Dot(parent, ringKey, size)
+    n.inner = K.Dot(parent, innerKey, size - 4)
+    n.inner:SetPoint("CENTER", n.ring, "CENTER", 0, 0)
+    function n:SetY(y) self.ring:ClearAllPoints(); self.ring:SetPoint("CENTER", parent, "TOPLEFT", THREAD_X, -y) end
+    function n:SetShown(shown) self.ring:SetShown(shown); self.inner:SetShown(shown) end
+    return n
 end
 
 -- One objective line of the current card: box (with a check when done), text, bar and counter.
@@ -276,23 +313,43 @@ local function newObjective(card, i)
     return line
 end
 
+-- The main progress of the current objective: up to ten boxes (one per item), more than that one bar, and "1 of 5".
+local function newProgress(card)
+    local p = {segs = {}}
+    p.bar = K.ProgressBar(card, {width = 100, height = MAIN_H})
+    p.count = text(card, "caption", "textSoft", "RIGHT")
+    p.count:SetWidth(MAIN_COUNT_W)
+    card.progress = p
+    return p
+end
+
+local function newSegment(card, p, i)
+    local seg = {edge = card:CreateTexture(nil, "ARTWORK"), fill = card:CreateTexture(nil, "OVERLAY")}
+    seg.edge:SetHeight(MAIN_H); seg.fill:SetHeight(MAIN_H - 2)
+    p.segs[i] = seg
+    return seg
+end
+
 local function newRow(frame, i)
     local row = CreateFrame("Button", nil, frame)
     row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     row:SetSize(windowWidth(), ROW_H)
     row.hover = row:CreateTexture(nil, "BACKGROUND"); row.hover:SetAllPoints()
     Th.Tint(row.hover, "SetColorTexture", "hover", .09); row.hover:Hide()
-    row.sep = row:CreateTexture(nil, "ARTWORK")                  -- fine line above every row
+    row.sep = row:CreateTexture(nil, "ARTWORK")                  -- fine line above every row but the first
     row.sep:SetHeight(1)
-    row.sep:SetPoint("TOPLEFT", row, "TOPLEFT", 12, 0); row.sep:SetPoint("TOPRIGHT", row, "TOPRIGHT", -12, 0)
-    Th.Tint(row.sep, "SetColorTexture", "goldDim", .25)
-    row.same = K.Dot(row, "gold", 6)                             -- same quest as the current step
-    row.same:SetPoint("CENTER", row, "TOPLEFT", 9, -12)
-    row.num = text(row, "body", "dim"); put(row.num, row, 16, 4); row.num:SetWidth(18)
-    row.title = text(row, "body", "textSoft"); put(row.title, row, 36, 4, 66)
-    row.time = text(row, "caption", "dim", "RIGHT"); row.time:SetWidth(48)
-    row.time:ClearAllPoints(); row.time:SetPoint("TOPRIGHT", row, "TOPRIGHT", -10, -6)
-    row.detail = text(row, "caption", "dim"); put(row.detail, row, 36, 20, 10)
+    row.sep:SetPoint("TOPLEFT", row, "TOPLEFT", LEFT_X, 0); row.sep:SetPoint("TOPRIGHT", row, "TOPRIGHT", -RIGHT_X, 0)
+    Th.Tint(row.sep, "SetColorTexture", "lineSoft")
+    row.node = node(row, NODE_ROW, "edge", "panel")
+    row.node:SetY(NODE_ROW_Y)
+    row.same = K.Dot(row, "gold", 4)                             -- same quest as the current step
+    row.same:SetPoint("CENTER", row.node.ring, "CENTER", 0, 0)
+    row.title = text(row, "body", "text"); put(row.title, row, LEFT_X, 9, RIGHT_X + TIME_W + ITEM_ICON + 12)
+    row.time = text(row, "caption", "dim", "RIGHT"); row.time:SetWidth(TIME_W)
+    row.time:ClearAllPoints(); row.time:SetPoint("TOPRIGHT", row, "TOPRIGHT", -RIGHT_X, -11)
+    row.item = row:CreateTexture(nil, "ARTWORK"); row.item:SetSize(ITEM_ICON, ITEM_ICON)    -- the use item, display only
+    row.item:SetPoint("TOPRIGHT", row, "TOPRIGHT", -(RIGHT_X + TIME_W + 6), -8); row.item:Hide()
+    row.detail = text(row, "caption", "dim"); put(row.detail, row, LEFT_X, 27, RIGHT_X)
     draggable(row, frame)
     row:SetScript("OnClick", function(self, button) UI.RowClick(self, self.step, button) end)
     row:SetScript("OnEnter", function(self) self.hover:Show(); if self.step then UI.StepTooltip(self, self.step) end end)
@@ -330,7 +387,6 @@ local function build()
     Th.Panel(frame, "surface")
     draggable(frame, frame)
     placeFrame(frame)
-    placeStrip()
     frame:SetScript("OnMouseWheel", function(self, delta)
         if cfg().collapsed then return end
         self.offset = (self.offset or 0) - delta             -- wheel up: earlier steps
@@ -340,10 +396,10 @@ local function build()
         if self.sizing and not self.laying then UI.RefreshStepBar() end
     end)
 
-    -- header: zone and level band; a click folds the list away
+    -- head: zone, level and experience; a click folds the list away
     frame.header = CreateFrame("Button", nil, frame)
-    frame.header:SetHeight(HEADER_H)
-    frame.header:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, 0); frame.header:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -100, 0)
+    frame.header:SetHeight(HEAD_H)
+    frame.header:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, 0); frame.header:SetPoint("TOPRIGHT", frame, "TOPRIGHT", 0, 0)
     frame.header:SetScript("OnClick", function()
         cfg().collapsed = not cfg().collapsed or nil
         UI.RefreshStepBar()
@@ -352,7 +408,8 @@ local function build()
     -- the region name itself opens the choice of zone blocks
     frame.zoneButton = CreateFrame("Button", nil, frame.header)
     frame.zoneButton:SetPoint("TOPLEFT", frame.header, "TOPLEFT", 0, 0)
-    frame.zoneButton:SetPoint("BOTTOMRIGHT", frame.header, "BOTTOMRIGHT", -50, 0)
+    frame.zoneButton:SetPoint("TOPRIGHT", frame.header, "TOPRIGHT", -(TOP_BTNS + 90), 0)
+    frame.zoneButton:SetHeight(TOP_H)
     frame.zoneButton:SetScript("OnClick", function(self) UI.ZoneMenu(self) end)
     frame.zoneButton:SetScript("OnEnter", function(self)
         local tip = _G.GameTooltip
@@ -361,12 +418,37 @@ local function build()
     end)
     frame.zoneButton:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)
     draggable(frame.zoneButton, frame)
-    frame.zone = K.Text(frame.header, "", "heading", "text")
-    frame.zone:SetPoint("LEFT", frame.header, "LEFT", 12, 0); frame.zone:SetPoint("RIGHT", frame.header, "RIGHT", -50, 0)
-    frame.zone:SetHeight(16); frame.zone:SetWordWrap(false); frame.zone:SetJustifyH("LEFT")
-    frame.band = K.Text(frame.header, "", "caption", "dim")
-    frame.band:SetPoint("RIGHT", frame.header, "RIGHT", -4, 0); frame.band:SetWidth(46)
+    frame.zone = K.Text(frame.header, "", "title", "gold")
+    frame.zone:SetPoint("LEFT", frame.header, "TOPLEFT", 14, -TOP_H / 2)
+    frame.zone:SetPoint("RIGHT", frame.header, "TOPRIGHT", -(TOP_BTNS + 94), -TOP_H / 2)
+    frame.zone:SetHeight(20); frame.zone:SetWordWrap(false); frame.zone:SetJustifyH("LEFT")
+    frame.band = K.Text(frame.header, "", "body", "textSoft")
+    frame.band:SetPoint("RIGHT", frame.header, "TOPRIGHT", -(TOP_BTNS + 4), -TOP_H / 2); frame.band:SetWidth(90)
     frame.band:SetHeight(14); frame.band:SetJustifyH("RIGHT")
+    -- experience: the own part of the level, the part the next steps add, and two small texts under the bar
+    frame.xp = CreateFrame("Frame", nil, frame.header)
+    frame.xp:SetHeight(6)
+    frame.xp:SetPoint("TOPLEFT", frame.header, "TOPLEFT", 14, -(TOP_H + 2))
+    frame.xp:SetPoint("TOPRIGHT", frame.header, "TOPRIGHT", -14, -(TOP_H + 2))
+    frame.xp.edge = frame.xp:CreateTexture(nil, "BACKGROUND"); frame.xp.edge:SetAllPoints()
+    Th.Tint(frame.xp.edge, "SetColorTexture", "line")
+    frame.xp.track = frame.xp:CreateTexture(nil, "BORDER")
+    frame.xp.track:SetPoint("TOPLEFT", frame.xp, "TOPLEFT", 1, -1); frame.xp.track:SetPoint("BOTTOMRIGHT", frame.xp, "BOTTOMRIGHT", -1, 1)
+    Th.Tint(frame.xp.track, "SetColorTexture", "inset")
+    frame.xp.fill = frame.xp:CreateTexture(nil, "ARTWORK")
+    frame.xp.fill:SetPoint("TOPLEFT", frame.xp, "TOPLEFT", 1, -1); frame.xp.fill:SetPoint("BOTTOMLEFT", frame.xp, "BOTTOMLEFT", 1, 1)
+    Th.Tint(frame.xp.fill, "SetColorTexture", "goldDim")
+    frame.xp.gain = frame.xp:CreateTexture(nil, "ARTWORK")
+    frame.xp.gain:SetPoint("TOPLEFT", frame.xp.fill, "TOPRIGHT", 0, 0); frame.xp.gain:SetPoint("BOTTOMLEFT", frame.xp.fill, "BOTTOMRIGHT", 0, 0)
+    Th.Tint(frame.xp.gain, "SetColorTexture", "gold", .4)
+    frame.xpLeft = text(frame.header, "caption", "dim"); put(frame.xpLeft, frame.header, 14, TOP_H + 12, 14)
+    frame.xpGain = text(frame.header, "caption", "dim", "RIGHT")
+    frame.xpGain:ClearAllPoints(); frame.xpGain:SetPoint("TOPRIGHT", frame.header, "TOPRIGHT", -14, -(TOP_H + 12))
+    frame.xpGain:SetWidth(250)
+    frame.headLine = frame:CreateTexture(nil, "ARTWORK")        -- under the head
+    frame.headLine:SetHeight(1)
+    frame.headLine:SetPoint("TOPLEFT", frame, "TOPLEFT", 1, -HEAD_H); frame.headLine:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -1, -HEAD_H)
+    Th.Tint(frame.headLine, "SetColorTexture", "line")
 
     frame.waypoint = K.IconButton(frame, "pin", 22, function() UI.StepWaypoint(Q.Current()) end, L.waypoint)
     frame.skip = K.IconButton(frame, "chevronRight", 22, function()
@@ -375,43 +457,52 @@ local function build()
     end, L.skipStep)
     frame.path = K.IconButton(frame, "quests", 22, function() UI.TogglePath() end, L.openPath)
     frame.close = K.IconButton(frame, "close", 22, function() UI.SetStepBarShown(false) end, L.hideStepBar)
-    frame.close:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -6, -3)
+    frame.close:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -6, -4)
     frame.path:SetPoint("RIGHT", frame.close, "LEFT", -2, 0)
     frame.skip:SetPoint("RIGHT", frame.path, "LEFT", -2, 0)
     frame.waypoint:SetPoint("RIGHT", frame.skip, "LEFT", -2, 0)
 
-    -- the current step: a container for the clicks and the fade, and the card inside it
+    -- the thread: one line through the whole list
+    frame.thread = frame:CreateTexture(nil, "ARTWORK")
+    frame.thread:SetWidth(2)
+    Th.Tint(frame.thread, "SetColorTexture", "line")
+    frame.thread:Hide()
+
+    -- the current step: a container for the clicks and the fade, its node on the thread, and the card inside it
     local cur = CreateFrame("Button", nil, frame)
     frame.current = cur
     cur.lines, cur.events = {}, {}
     cur:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-    cur:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, -HEADER_H); cur.headY = HEADER_H; cur:SetWidth(windowWidth()); cur:SetHeight(40)
+    cur:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, -HEAD_H); cur:SetWidth(windowWidth()); cur:SetHeight(40)
     draggable(cur, frame)
     cur:SetScript("OnClick", function(self, button) UI.RowClick(self, self.step, button) end)
     cur:SetScript("OnEnter", function(self) if self.step then UI.StepTooltip(self, self.step) end end)
     cur:SetScript("OnLeave", UI.HideTooltip)
-    frame.status = text(cur, "body", "textSoft"); put(frame.status, cur, 12, 2, 10)
+    frame.status = text(cur, "body", "textSoft"); put(frame.status, cur, 14, 8, 10)
     frame.status:Hide()
+    cur.node = node(cur, NODE_CUR, "goldDim", "gold")
+    cur.node:SetY(NODE_CUR_Y)
 
-    local card = CreateFrame("Frame", nil, cur, BackdropTemplateMixin and "BackdropTemplate" or nil)
+    local card = CreateFrame("Frame", nil, cur)
     cur.card = card
     card.lines, card.events = cur.lines, cur.events
-    card:SetPoint("TOPLEFT", cur, "TOPLEFT", CARD_X, -CARD_Y); card:SetPoint("TOPRIGHT", cur, "TOPRIGHT", -CARD_X, -CARD_Y)
+    card:SetPoint("TOPLEFT", cur, "TOPLEFT", 0, 0); card:SetPoint("TOPRIGHT", cur, "TOPRIGHT", 0, 0)
     card:SetHeight(60)
-    Th.Panel(card, "inset")
-    card.stripe = card:CreateTexture(nil, "ARTWORK")             -- the gold accent on the left edge
-    card.stripe:SetWidth(2)
-    card.stripe:SetPoint("TOPLEFT", card, "TOPLEFT", 1, -1); card.stripe:SetPoint("BOTTOMLEFT", card, "BOTTOMLEFT", 1, 1)
-    Th.Tint(card.stripe, "SetColorTexture", "gold")
-    frame.title = text(card, "body", "text"); put(frame.title, card, TEXT_L, 8, 86)
-    frame.arrow = K.Icon(card, "chevronRight", 16, "gold")
-    frame.arrow:SetPoint("TOPRIGHT", card, "TOPRIGHT", -66, -8)
-    frame.distance = text(card, "caption", "textSoft", "RIGHT"); frame.distance:SetWidth(52)
-    frame.distance:ClearAllPoints(); frame.distance:SetPoint("TOPRIGHT", card, "TOPRIGHT", -TEXT_R, -10)
-    frame.where = text(card, "caption", "textSoft"); put(frame.where, card, TEXT_L, 26, TEXT_R)
+    card.sep = card:CreateTexture(nil, "ARTWORK")               -- under the card
+    card.sep:SetHeight(1)
+    card.sep:SetPoint("BOTTOMLEFT", card, "BOTTOMLEFT", LEFT_X, 0); card.sep:SetPoint("BOTTOMRIGHT", card, "BOTTOMRIGHT", -RIGHT_X, 0)
+    Th.Tint(card.sep, "SetColorTexture", "line")
+    frame.lead = text(card, "caption", "goldDim"); put(frame.lead, card, LEFT_X, 8, 100)
+    frame.title = text(card, "title", "goldText"); put(frame.title, card, LEFT_X, 24, 100)
+    frame.arrow = K.Icon(card, "chevronRight", 18, "gold")
+    frame.arrow:SetPoint("TOPRIGHT", card, "TOPRIGHT", -(RIGHT_X + 58), -26)
+    frame.distance = text(card, "heading", "goldBright", "RIGHT"); frame.distance:SetWidth(56)
+    frame.distance:ClearAllPoints(); frame.distance:SetPoint("TOPRIGHT", card, "TOPRIGHT", -RIGHT_X, -28)
+    frame.where = text(card, "caption", "textSoft"); put(frame.where, card, LEFT_X, STRIP_Y, RIGHT_X)
 
-    -- the next steps (rows are made when the height has room for them)
+    -- the next steps (rows are made when the height has room for them), and the line under them
     frame.rows = {}
+    frame.foot = text(frame, "caption", "muted")
 
     -- grip bottom right: drag to change the size (not in combat: the action strip cannot follow)
     local grip = CreateFrame("Button", nil, frame)
@@ -431,14 +522,26 @@ local function build()
     end)
     grip:SetScript("OnMouseUp", function() finishSizing(frame) end)
 
-    local since = 0
+    -- experience: the bar follows the game's events, the layout is not touched
+    frame.events = CreateFrame("Frame")
+    for _, name in ipairs({"PLAYER_XP_UPDATE", "PLAYER_LEVEL_UP"}) do pcall(frame.events.RegisterEvent, frame.events, name) end
+    frame.events:SetScript("OnEvent", function() UI.UpdateStepBarXp() end)
+
+    local since, slow = 0, 0
     frame:SetScript("OnUpdate", function(self, elapsed)
         if self.moving then placeStrip() end                 -- the action strip follows the window while it is dragged
         since = since + elapsed
         if since < TICK then return end
+        slow = slow + since
         since = 0
         UI.UpdateStepBarArrow()
+        if slow >= SLOW_TICK then
+            slow = 0
+            local strip = UI.ActionStrip
+            if type(strip) == "table" and type(strip.UpdateDistances) == "function" then pcall(strip.UpdateDistances) end
+        end
     end)
+    placeStrip()                                             -- the window is complete: the strip attaches to it
     return frame
 end
 
@@ -463,6 +566,46 @@ function UI.UpdateStepBarArrow()
     end
 end
 
+-- ------------------------------------------------------------------ experience
+-- The bar and its texts: the part of the level the character has, the part the next steps add (the level at the end of
+-- the third step, at most the end of this level), what is missing, and what the next steps bring in percent. Also the
+-- level band of the head. Own frames and texts only; the events call it without a new layout.
+function UI.UpdateStepBarXp()
+    local frame = bar
+    if not (frame and frame.xp) then return end
+    local p = A.Player()
+    local shown = frame.step ~= nil and p.xpMax > 0
+    frame.xp:SetShown(shown); frame.xpLeft:SetShown(shown); frame.xpGain:SetShown(shown)
+    if not shown then
+        frame.band:SetText("")
+        return
+    end
+    local own = clamp(p.xp / p.xpMax, 0, 1)
+    local steps = Q.Steps()
+    local gain, counted = 0, 0
+    for i = math.min(3, #steps), 2, -1 do                    -- the third step, else the last one with a level
+        local level = steps[i].level
+        if level then
+            gain = clamp(math.min(level, p.level + 1) - (p.level + own), 0, 1 - own)
+            counted = i - 1
+            break
+        end
+    end
+    local inner = math.max(0, (frame:GetWidth() or windowWidth()) - 28 - 2)
+    local fill = math.floor(inner * own + 0.5)
+    local add = math.min(math.floor(inner * gain + 0.5), math.max(0, inner - fill))
+    frame.xp.fill:SetWidth(math.max(0.001, fill)); frame.xp.fill:SetShown(fill > 0)
+    frame.xp.gain:SetWidth(math.max(0.001, add)); frame.xp.gain:SetShown(add > 0)
+    frame.xpLeft:SetText(string.format(L.xpLeft, thousands(math.max(0, p.xpMax - p.xp))))
+    local percent = math.floor(gain * 100 + 0.5)
+    local gainText = ""
+    if percent > 0 then
+        gainText = counted == 1 and string.format(L.xpGainOne, percent) or string.format(L.xpGainMany, counted, percent)
+    end
+    frame.xpGain:SetText(gainText)
+    frame.band:SetText(string.format(L.levelBand, p.level, p.level + 1))
+end
+
 -- ------------------------------------------------------------------ content
 local function zoneName(data, zone)
     local map = A.MapOfZone(data, zone)
@@ -473,8 +616,8 @@ local function zoneName(data, zone)
     return NS.Text(rec.de ~= nil and rec.de ~= "" and rec.de or rec.n, rec.n)
 end
 
--- Zones of the current route section and its level band (the player's level up to the end of the route as fallback).
-local function headerTexts(step)
+-- Zones of the current route section (the first zone with a site as fallback), at most two, separated by a comma.
+local function headerZones(step)
     local data, route = Q.Data(), Q.route
     local section = route and route.section
     local zones = section and section.zones
@@ -490,15 +633,7 @@ local function headerTexts(step)
         local name = zoneName(data, z)
         if name and not seen[name] and #names < 2 then seen[name] = true; names[#names + 1] = name end
     end
-    local band = ""
-    local from, to
-    if section and section.from and section.to then
-        from, to = math.floor(section.from), math.ceil(section.to)
-    elseif route and route.endLevel then
-        from, to = A.Player().level, math.floor(route.endLevel)
-    end
-    if from and to then band = from == to and tostring(from) or (from .. "–" .. to) end
-    return table.concat(names, ", "), band
+    return table.concat(names, ", ")
 end
 
 -- Where a step is: the detail (person or quest) and the zone, separated by a comma; a travel step names its zone itself.
@@ -542,6 +677,47 @@ local function hideLines(cur, firstObjective, firstEvent)
     for i = firstEvent, #cur.events do cur.events[i]:Hide() end
 end
 
+local function hideProgress(card)
+    local p = card.progress
+    if not p then return end
+    p.bar:Hide(); p.count:Hide()
+    for _, seg in ipairs(p.segs) do seg.edge:Hide(); seg.fill:Hide() end
+end
+
+-- The progress of the objective the step is about: boxes for up to ten, a bar above that, "1 of 5" on the right.
+local function fillProgress(card, y, width, o)
+    local p = card.progress or newProgress(card)
+    local have = o.finished and o.need or math.min(o.done or 0, o.need)
+    local total = width - LEFT_X - RIGHT_X - MAIN_COUNT_W - 8
+    p.count:ClearAllPoints(); p.count:SetPoint("TOPRIGHT", card, "TOPRIGHT", -RIGHT_X, -(y - 3))
+    p.count:SetText(string.format(L.countOf, have, o.need)); p.count:Show()
+    if o.need <= MAX_SEGMENTS then
+        p.bar:Hide()
+        local each = math.floor((total - (o.need - 1) * SEG_GAP) / o.need)
+        for i = 1, MAX_SEGMENTS do
+            local seg = p.segs[i] or (i <= o.need and newSegment(card, p, i)) or nil
+            if seg then
+                if i <= o.need then
+                    local x = LEFT_X + (i - 1) * (each + SEG_GAP)
+                    local done = i <= have
+                    seg.edge:SetWidth(each); seg.fill:SetWidth(math.max(1, each - 2))
+                    seg.edge:ClearAllPoints(); seg.edge:SetPoint("TOPLEFT", card, "TOPLEFT", x, -y)
+                    seg.fill:ClearAllPoints(); seg.fill:SetPoint("TOPLEFT", card, "TOPLEFT", x + 1, -(y + 1))
+                    Th.Tint(seg.edge, "SetColorTexture", done and "gold" or "fieldEdge")
+                    Th.Tint(seg.fill, "SetColorTexture", done and "gold" or "inset")
+                    seg.edge:Show(); seg.fill:Show()
+                else
+                    seg.edge:Hide(); seg.fill:Hide()
+                end
+            end
+        end
+    else
+        for _, seg in ipairs(p.segs) do seg.edge:Hide(); seg.fill:Hide() end
+        p.bar:ClearAllPoints(); p.bar:SetPoint("TOPLEFT", card, "TOPLEFT", LEFT_X, -y)
+        p.bar:SetBarWidth(total); p.bar:SetValue(have, o.need); p.bar:SetTone("gold"); p.bar:Show()
+    end
+end
+
 -- One objective line: box, text, and for a counted objective the bar and "3/10" on the right.
 local function fillGoal(card, i, y, o, state)
     local line = card.lines[i] or newObjective(card, i)
@@ -551,7 +727,7 @@ local function fillGoal(card, i, y, o, state)
     Th.Tint(line.box, "SetBackdropBorderColor", done and "success" or "goldDim")
     -- the game's line ends in "3/10"; the count is shown beside the bar instead
     line.text:SetText((o.text:gsub("%s*:?%s*%d+%s*/%s*%d+%s*$", "")))
-    Th.Tint(line.text, "SetTextColor", (done or state == "preview") and "dim" or (state == "own" and "text" or "textSoft"))
+    Th.Tint(line.text, "SetTextColor", (done or state == "preview") and "dim" or "textSoft")
     local counted = o.need > 0
     put(line.text, card, TEXT_L + 18, y, counted and (TEXT_R + COUNT_W + BAR_W + 12) or TEXT_R)
     line.text:Show()
@@ -568,24 +744,39 @@ local function fillGoal(card, i, y, o, state)
     end
 end
 
--- Fills the card: where, every objective of the quest, the events before the step. Returns the card height.
-local function fillCard(card, step)
+-- Fills the card: verb and name, the room of the target strip (it hangs at STRIP_Y whatever follows), where, the
+-- progress, the other objectives of the quest, the events before the step. Returns the card height.
+local function fillCard(card, step, width)
     local frame = bar
-    local where = whereText(step)
+    local verb, name = Tx.StepParts(step)
+    frame.lead:SetText(Tx.StepLead(step, verb)); frame.title:SetText(name)
+    local y = STRIP_Y
+    local room = stripHeight()
+    if room > 0 then y = y + room + 8 end
+    local where = step.kind ~= "O" and whereText(step) or nil
     frame.where:SetText(where or ""); frame.where:SetShown(where ~= nil)
-    local y = where and 46 or 28
+    if where then put(frame.where, card, LEFT_X, y, RIGHT_X); y = y + LINE_H end
     local goals, preview = goalsOf(step)
-    local shown = 0
     if step.kind == "T" and #goals > 0 then
         local all = true
         for _, o in ipairs(goals) do if not o.finished then all = false end end
         if all then goals = {{text = L.allGoalsDone, done = 0, need = 0, finished = true}} end
     end
+    local own = step.kind == "O" and step.obj and goals[step.obj] or nil   -- the objective the step is about
+    if own and own.need > 0 and not preview then
+        fillProgress(card, y + 4, width, own)
+        y = y + 4 + MAIN_H + 10
+    else
+        hideProgress(card)
+    end
+    local shown = 0
     for i, o in ipairs(goals) do
-        if i > MAX_OBJECTIVES then break end
-        local state = preview and "preview" or ((step.kind == "O" and step.obj == i) and "own" or "open")
-        fillGoal(card, i, y, o, state)
-        shown, y = i, y + LINE_H
+        if shown >= MAX_OBJECTIVES then break end
+        if not (own and i == step.obj) then
+            shown = shown + 1
+            fillGoal(card, shown, y, o, preview and "preview" or "open")
+            y = y + LINE_H
+        end
     end
     local events = 0
     for _, ev in ipairs(step.before or {}) do
@@ -600,18 +791,7 @@ local function fillCard(card, step)
         end
     end
     hideLines(card, shown + 1, events + 1)
-    return y + 8
-end
-
--- Top of the current step: the header and the room for the action strip. Only own frames move.
-local function headOf(frame)
-    local head = HEADER_H + stripHeight()
-    local cur = frame.current
-    if cur.headY ~= head then
-        cur.headY = head
-        cur:ClearAllPoints(); cur:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, -head)
-    end
-    return head
+    return y + 12
 end
 
 local function showStatus(frame, message)
@@ -619,14 +799,38 @@ local function showStatus(frame, message)
     local cur = frame.current
     cur.step = nil
     frame.zone:SetText(L.title); frame.band:SetText("")
-    cur.card:Hide()
+    cur.card:Hide(); cur.node:SetShown(false)
     frame.status:SetText(message); frame.status:Show()
     hideLines(cur, 1, 1)
     for _, row in ipairs(frame.rows) do row:Hide() end
+    frame.thread:Hide(); frame.foot:Hide()
     frame.waypoint:Hide(); frame.skip:Hide()
+    UI.UpdateStepBarXp()
     cur:SetWidth(frame.sizing and frame:GetWidth() or windowWidth())
-    cur:SetHeight(24)
-    if not frame.sizing then frame:SetHeight(headOf(frame) + 24 + BOTTOM) end
+    cur:SetHeight(32)
+    if not frame.sizing then frame:SetHeight(HEAD_H + 32 + BOTTOM) end
+end
+
+-- "7 more steps to level 8, about 31 minutes": the steps after the last shown one up to the first that reaches the next
+-- full level; nil when there is none or the times are unknown.
+local function footText(steps, last)
+    local level
+    for i = last, 1, -1 do
+        if steps[i] and steps[i].level then level = steps[i].level; break end
+    end
+    if not level then return nil end
+    local target = math.floor(level) + 1
+    for j = last + 1, #steps do
+        local lv = steps[j].level
+        if lv and lv >= target then
+            local a, b = steps[last] and steps[last].at, steps[j].at
+            if not (a and b) then return nil end
+            local minutes = math.floor((b - a) / 60 + 0.5)
+            local when = minutes >= 2 and string.format(L.aboutMinutes, minutes) or L.aboutMinute
+            return string.format(j - last == 1 and L.moreStepsOne or L.moreStepsMany, j - last, target, when)
+        end
+    end
+    return nil
 end
 
 local STATUS_TEXT = {planning = "planning", loading = "planning", nodata = "nodata", nostart = "nostart", toohigh = "toohigh", error = "error"}
@@ -678,31 +882,30 @@ function UI.RefreshStepBar()
     frame.step, cur.step = step, step
     frame.waypoint:SetShown(step.site ~= nil); frame.skip:Show()
 
-    local zone, band = headerTexts(step)
-    frame.zone:SetText(zone); frame.band:SetText(band)
+    frame.zone:SetText(headerZones(step))
+    UI.UpdateStepBarXp()
 
-    frame.status:Hide(); cur.card:Show()
-    frame.title:SetText(titleText(step))
-    local cardHeight = fillCard(cur.card, step)
-    cur.card:SetHeight(cardHeight)
-    local blockHeight = cardHeight + 2 * CARD_Y
+    frame.status:Hide(); cur.card:Show(); cur.node:SetShown(true)
+    cur.card:SetHeight(fillCard(cur.card, step, width))
+    local blockHeight = cur.card:GetHeight()
     cur:SetWidth(width); cur:SetHeight(blockHeight)
 
     -- the next steps: as many rows as the height has room for (4 until the player has sized the window)
     local steps = Q.Steps()
     local total = #steps
     local collapsed = cfg().collapsed == true
-    local head = headOf(frame)
+    local top = HEAD_H + blockHeight
     local maxHeight = frame.sizing and frame:GetHeight() or cfg().h
     local fit = DEFAULT_ROWS
     if type(maxHeight) == "number" then
-        fit = clamp(math.floor((maxHeight - (head + blockHeight + 4) - BOTTOM) / ROW_H), 0, MAX_ROWS)
+        fit = clamp(math.floor((maxHeight - top - FOOT_H - BOTTOM) / ROW_H), 0, MAX_ROWS)
     end
     local offset = math.max(0, math.min(frame.offset or 0, total - 1 - math.max(1, fit)))
     frame.offset = offset
     local count = collapsed and 0 or math.max(0, math.min(fit, total - 1 - offset))
-    local top = head + blockHeight + 4
     for i = #frame.rows + 1, count do newRow(frame, i) end
+    local strip = UI.ActionStrip
+    local itemOf = type(strip) == "table" and type(strip.QuestItemIcon) == "function" and strip.QuestItemIcon or nil
     for i, row in ipairs(frame.rows) do
         local index = 1 + offset + i
         local next = i <= count and steps[index] or nil
@@ -710,20 +913,38 @@ function UI.RefreshStepBar()
         if next then
             row:ClearAllPoints(); row:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, -(top + (i - 1) * ROW_H))
             row:SetWidth(width)
-            row.num:SetText(index); row.title:SetText(Tx.StepTitle(next))
+            row.title:SetText(rowTitle(next))
             row.time:SetText((next.at and step.at) and clock(next.at - step.at) or "")
             row.detail:SetText(rowDetail(next, step))
             row.same:SetShown(next.quest ~= nil and next.quest == step.quest)
+            row.sep:SetShown(i > 1)
+            local icon = itemOf and next.kind == "O" and next.task and next.task.unit == "use" and itemOf(next.quest) or nil
+            if icon then row.item:SetTexture(icon); row.item:Show() else row.item:Hide() end
             row:Show()
         else
             row:Hide()
         end
     end
+    -- the thread runs from the current step's node to the last shown step's node
+    if count > 0 then
+        local from, to = HEAD_H + NODE_CUR_Y, top + (count - 1) * ROW_H + NODE_ROW_Y
+        frame.thread:ClearAllPoints()
+        frame.thread:SetPoint("TOPLEFT", frame, "TOPLEFT", THREAD_X - 1, -from)
+        frame.thread:SetHeight(to - from)
+        frame.thread:Show()
+    else
+        frame.thread:Hide()
+    end
+    local foot = count > 0 and footText(steps, offset + 1 + count) or nil
+    frame.foot:SetText(foot or "")
+    frame.foot:SetShown(foot ~= nil)
+    if foot then put(frame.foot, frame, LEFT_X, top + count * ROW_H + 4, RIGHT_X + GRIP_SIZE) end
     if not frame.sizing then
-        frame:SetHeight(head + blockHeight + (count > 0 and 4 + count * ROW_H or 0) + BOTTOM)
+        frame:SetHeight(top + count * ROW_H + (foot and FOOT_H or 0) + BOTTOM)
     end
     frame.laying = nil
     UI.UpdateStepBarArrow()
+    if frame.placedWidth ~= width then frame.placedWidth = width; placeStrip() end   -- the strip is as wide as the card
 end
 
 Q.OnChange(function() UI.RefreshStepBar() end)

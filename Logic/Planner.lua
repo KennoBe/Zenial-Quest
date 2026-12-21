@@ -518,7 +518,10 @@ function Planner:SetState(st)
         remaining = st.remaining or {}, mask = mask, bind = bind, hsReady = st.hearthIn or 0.0, open = open}
 end
 
-function Planner:Simulate(seq, limit, trace, chosen)
+-- wantState (optional): true makes Simulate return the end state as a fifth value, in the format of SetState (see the
+-- header) plus the extras of the report: pos (site), secs, totalXp, open (quests in the log), done (turned in) and
+-- shares = {travel, onsite, talk, grind, other} in seconds (they add up to secs). Without it nothing changes.
+function Planner:Simulate(seq, limit, trace, chosen, wantState)
     local tasks, sites = self.tasks, self.sites
     local xpNeed = self.xpNeed
     local pos = self.startPos
@@ -530,6 +533,7 @@ function Planner:Simulate(seq, limit, trace, chosen)
     local bind, hsReady = 0, 0.0
     local lastDungeon, lastDungeonStep = 0, -9
     local openQuests = 0
+    local tTravel, tOnsite, tTalk, tOther = 0.0, 0.0, 0.0, 0.0   -- time shares for the end state
     local st = self.state
     if st then
         level, xp = st.level, st.xp
@@ -612,6 +616,7 @@ function Planner:Simulate(seq, limit, trace, chosen)
                         flight = how and {self.flights[how[1]], self.flights[how[2]]} or nil}
                 end
                 t = t + tr
+                tTravel = tTravel + tr
                 pos = siteIdx
                 local fl = self.siteFlight[siteIdx]
                 for _, k in ipairs(fl) do
@@ -627,6 +632,7 @@ function Planner:Simulate(seq, limit, trace, chosen)
                     if here >= 4 and here > there then
                         bind = k
                         t = t + 20.0
+                        tOther = tOther + 20.0
                         if trace then trace[#trace + 1] = {e = "bind", t = t, who = self.inns[k]} end
                     end
                 end
@@ -657,6 +663,7 @@ function Planner:Simulate(seq, limit, trace, chosen)
             if site ~= nil and site.dungeon ~= 0 and (kind == "O" or rem > 0) then
                 if not (lastDungeon == site.dungeon and lastDungeonStep == i - 1) then
                     t = t + DUNGEON_SECS
+                    tOther = tOther + DUNGEON_SECS
                     gained = gained + DUNGEON_KILLS * mobXp(site.level ~= 0 and site.level or level, level) * 2.0 * 0.28
                     if trace then trace[#trace + 1] = {e = "dungeon", t = t, site = site} end
                 end
@@ -669,17 +676,20 @@ function Planner:Simulate(seq, limit, trace, chosen)
                 if rem > 0 then                                 -- quest starts from a dropped item
                     local secs, kxp = self:Onsite(task, site, level, rem)
                     t = t + secs
+                    tOnsite = tOnsite + secs
                     gained = gained + kxp
                 end
                 t = t + TALK_SECS
+                tTalk = tTalk + TALK_SECS
                 accepted[quest.id] = true
                 openQuests = openQuests + 1
-                if openQuests > LOG_LIMIT then t = t + 900.0 end
+                if openQuests > LOG_LIMIT then t = t + 900.0; tOther = tOther + 900.0 end
                 if trace then trace[#trace + 1] = {e = "accept", t = t, task = task, site = site, level = level} end
             elseif kind == "O" then
                 if rem > 0 then
                     local secs, kxp, count = self:Onsite(task, site, level, rem)
                     t = t + secs
+                    tOnsite = tOnsite + secs
                     gained = gained + kxp
                     remaining[task.id] = 0.0
                     if count > 0 then
@@ -712,6 +722,7 @@ function Planner:Simulate(seq, limit, trace, chosen)
                 end
             else
                 t = t + TALK_SECS
+                tTalk = tTalk + TALK_SECS
                 local q = questXp(quest.xp, quest.level, level)
                 gained = gained + q
                 done[quest.id] = true
@@ -736,8 +747,26 @@ function Planner:Simulate(seq, limit, trace, chosen)
         end
     end
     self:_tick()
-    if result then return result[1], result[2], result[3], result[4] end
-    return t, level + xp / (xpNeed[level] or 1e12), totalXp, grind
+    local state
+    if wantState then
+        local nodes, open = {}, {}
+        for k, f in ipairs(self.flights) do
+            if floor(mask / self.pow2[k]) % 2 == 1 then nodes[f.node] = true end
+        end
+        for q in pairs(accepted) do
+            if not done[q] then open[q] = true end
+        end
+        local openCount = 0
+        for _ in pairs(open) do openCount = openCount + 1 end
+        local rest = {}
+        for k, v in pairs(remaining) do rest[k] = v end
+        state = {pos = pos, x = self.sx[pos], y = self.sy[pos], level = level, xp = xp, accepted = open,
+            remaining = rest, nodes = nodes, bind = bind > 0 and self.inns[bind].npc or nil,
+            hearthIn = max(0.0, hsReady - t), open = openCount, done = done, secs = t, totalXp = totalXp,
+            shares = {travel = tTravel, onsite = tOnsite, talk = tTalk, grind = grind, other = tOther}}
+    end
+    if result then return result[1], result[2], result[3], result[4], state end
+    return t, level + xp / (xpNeed[level] or 1e12), totalXp, grind, state
 end
 
 function Planner:Cost(seq, limit)

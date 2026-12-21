@@ -1,6 +1,6 @@
 local _, NS = ...
--- Action strip below the step window: buttons for the creatures / NPCs the next steps need (click targets them,
--- wanted creatures get a raid mark) and for usable quest items from the bags. The strip and its secure buttons hang on
+-- Action strip below the step window: buttons for the creatures / NPCs the next steps need (click targets them and
+-- gives a wanted creature its raid mark; nothing is marked by hovering or by nameplates, the owner's choice) and for usable quest items from the bags. The strip and its secure buttons hang on
 -- UIParent, never on the step window: a frame with a protected child anchored to it turns protected itself and the
 -- window could no longer change its height in combat. In combat nothing secure is touched; changes wait for
 -- PLAYER_REGEN_ENABLED.
@@ -163,6 +163,7 @@ local function newButton(isTarget)
     local b = CreateFrame("Button", nil, strip, "SecureActionButtonTemplate")
     -- both: the secure template acts on up or down depending on the ActionButtonUseKeyDown setting
     b:RegisterForClicks("AnyUp", "AnyDown")
+    if isTarget then b:HookScript("PostClick", function(self) Strip.OnTargetClick(self) end) end
     b:SetSize(isTarget and TARGET_W or ITEM_W, HEIGHT - 2 * PAD)
     b.hover = b:CreateTexture(nil, "BACKGROUND"); b.hover:SetAllPoints()
     Th.Tint(b.hover, "SetColorTexture", "hover", .09); b.hover:Hide()
@@ -271,7 +272,7 @@ local function apply()
             nt = nt + 1
             b = targetButtons[nt] or newButton(true); targetButtons[nt] = b
             local entry = slot.target
-            b.itemId, b.step, b.targetName = nil, entry.step, entry.name
+            b.itemId, b.step, b.targetName, b.entry = nil, entry.step, entry.name, entry
             b:SetAttribute("type", "macro")
             b:SetAttribute("macrotext", "/targetexact " .. entry.name)
             b.label:SetText(entry.name)
@@ -279,7 +280,7 @@ local function apply()
         else
             ni = ni + 1
             b = itemButtons[ni] or newButton(false); itemButtons[ni] = b
-            b.itemId, b.step, b.targetName = slot.item.id, nil, nil
+            b.itemId, b.step, b.targetName, b.entry = slot.item.id, nil, nil, nil
             b:SetAttribute("type", "item")
             b:SetAttribute("item", "item:" .. slot.item.id)
             if slot.item.icon then b.icon:SetTexture(slot.item.icon); b.icon:SetVertexColor(1, 1, 1) end
@@ -332,11 +333,31 @@ function Strip.Refresh()
     apply()
 end
 
-local function onEvent(_, event, unit)
+-- The last click on a target button: its npc id and when. The secure macro targets during the click; the mark follows
+-- right after (PostClick) or with the target change it caused.
+local clickedNpc, clickedAt = nil, 0
+local CLICK_WINDOW = 1.0
+
+local function markClicked()
+    if not clickedNpc or (A.Now() - clickedAt) > CLICK_WINDOW then return end
+    local guid = call(UnitGUID, "target")
+    local npc = type(guid) == "string" and tonumber(guid:match("^%a+%-%d+%-%d+%-%d+%-%d+%-(%d+)"))
+    if npc == clickedNpc then
+        clickedNpc = nil
+        markUnit("target")
+    end
+end
+
+function Strip.OnTargetClick(button)
+    local entry = button and button.entry
+    if not entry then return end
+    clickedNpc, clickedAt = entry.npc, A.Now()
+    markClicked()
+end
+
+local function onEvent(_, event)
     if not Q.db then return end
-    if event == "PLAYER_TARGET_CHANGED" then markUnit("target")
-    elseif event == "UPDATE_MOUSEOVER_UNIT" then markUnit("mouseover")
-    elseif event == "NAME_PLATE_UNIT_ADDED" then markUnit(unit)
+    if event == "PLAYER_TARGET_CHANGED" then markClicked()
     elseif event == "PLAYER_REGEN_ENABLED" then
         if pending then
             if Q.status == "ready" then items = collectItems() end
@@ -351,7 +372,7 @@ local function onEvent(_, event, unit)
 end
 
 events = CreateFrame("Frame")
-for _, name in ipairs({"PLAYER_TARGET_CHANGED", "UPDATE_MOUSEOVER_UNIT", "NAME_PLATE_UNIT_ADDED",
+for _, name in ipairs({"PLAYER_TARGET_CHANGED",
     "PLAYER_REGEN_ENABLED", "BAG_UPDATE_DELAYED", "BAG_UPDATE_COOLDOWN"}) do
     pcall(events.RegisterEvent, events, name)
 end

@@ -1,0 +1,739 @@
+local _, NS = ...
+-- ZENIAL Quest: builds the world (quests, tasks, sites, order rules, services) from the data set. Pure logic, no client calls.
+-- Port of prototype/zq_dataset.py (DatasetWorld); field names follow the Python objects Site, Task and Quest.
+--
+-- Numbering differs from the prototype in one way: Lua counts from 1. Task ids, site ids (task.sites, preds, succs,
+-- world.startSite), the objective index task.obj and place indexes (site.ref = {"p", place}) are the Python numbers + 1.
+-- The order is the same as in the prototype, so task id N is Python task N - 1. A stable key that does not depend on
+-- the counting is (quest id, kind "A"/"O"/"T", objective index): see World:FindTask.
+--
+-- Use:  local world = NS.World.New(NS.Data.H, {race = "orc", class = "schamane", zones = {14, 1637, 17},
+--           sortOnly = nil, maxQuestLevel = 20, dungeons = false, elite = false})
+-- race and class are a name from W.RACES / W.CLASSES or the bit itself (up to 2^33, checked with arithmetic, the
+-- client's bit library only has 32 bits).
+-- Yields are keyed by the source key of the data ("n123"); site.comp is an array of {key, kind, id, count}.
+-- Values the data lacks are estimated and listed in world.assumptions (xp, count, yield, talk: {{quest id, text}}).
+local W = {}
+NS.World = W
+
+W.RACES = {orc = 2, untot = 16, tauren = 32, troll = 128}
+W.CLASSES = {krieger = 1, paladin = 2, jaeger = 4, schurke = 8, priester = 16, schamane = 64,
+    magier = 128, hexer = 256, druide = 1024}
+
+W.ASSUMED_COUNT = 8           -- objective without a count in the data set
+W.ASSUMED_YIELD_NPC = 0.35    -- drop chance of an item from a creature, when unknown
+W.ASSUMED_YIELD_OBJECT = 1.0  -- items from an object, when unknown
+W.DUNGEON_SOURCE_COUNT = 5    -- spawn weight per source at a dungeon site (the data set has 0 there)
+W.SEASONAL_SORT = -22         -- quest sort "seasonal": never part of a path
+W.LEVEL_SPAN_MAX = 8          -- a creature level span wider than this is replaced by its lower level
+-- Kinds that never become part of a path.
+W.IGNORED_KINDS = {pvp = true, raid = true, ["repeat"] = true, skill = true, rep = true, spell = true}
+
+-- Experience to the next level, 1..60 (the data set has no such table; same values as the prototype).
+W.XP_FOR_LEVEL = {
+    [1] = 400, [2] = 900, [3] = 1400, [4] = 2100, [5] = 2800, [6] = 3600, [7] = 4500, [8] = 5400, [9] = 6500,
+    [10] = 7600, [11] = 8800, [12] = 10100, [13] = 11400, [14] = 12900, [15] = 14400, [16] = 16000, [17] = 17700,
+    [18] = 19400, [19] = 21300, [20] = 23200, [21] = 25200, [22] = 27300, [23] = 29400, [24] = 31700,
+    [25] = 34000, [26] = 36400, [27] = 38900, [28] = 41400, [29] = 44300, [30] = 47400, [31] = 50800,
+    [32] = 54500, [33] = 58600, [34] = 62800, [35] = 67100, [36] = 71600, [37] = 76100, [38] = 80800,
+    [39] = 85700, [40] = 90700, [41] = 95800, [42] = 101000, [43] = 106300, [44] = 111800, [45] = 117500,
+    [46] = 123200, [47] = 129100, [48] = 135100, [49] = 141200, [50] = 147500, [51] = 153900, [52] = 160400,
+    [53] = 167100, [54] = 173900, [55] = 180800, [56] = 187900, [57] = 195000, [58] = 202300, [59] = 209800,
+    [60] = 217400}
+
+local floor = math.floor
+
+-- Python truthiness: nil, false, 0, "" and empty tables are false.
+local function truthy(value)
+    if value == nil or value == false or value == 0 or value == "" then return false end
+    if type(value) == "table" and next(value) == nil then return false end
+    return true
+end
+
+-- Python `a or b`.
+local function or2(a, b)
+    if truthy(a) then return a end
+    return b
+end
+
+local function setOf(list)
+    local set = {}
+    for _, value in ipairs(list or {}) do set[value] = true end
+    return set
+end
+
+-- True when the two masks share a bit. Arithmetic instead of bit operations: the masks can exceed 32 bits.
+local function sharesBit(mask, bits)
+    for i = 0, 52 do
+        local p = 2 ^ i
+        if p > mask and p > bits then return false end
+        if floor(mask / p) % 2 == 1 and floor(bits / p) % 2 == 1 then return true end
+    end
+    return false
+end
+
+local function keyParts(text)
+    return string.sub(text, 1, 1), tonumber(string.sub(text, 2))
+end
+
+-- Intercept and slope of a least-squares line.
+local function ols(xs, ys)
+    local n = #xs
+    local sx, sy = 0, 0
+    for i = 1, n do sx = sx + xs[i]; sy = sy + ys[i] end
+    local mx, my = sx / n, sy / n
+    local den, num = 0, 0
+    for i = 1, n do
+        den = den + (xs[i] - mx) ^ 2
+        num = num + (xs[i] - mx) * (ys[i] - my)
+    end
+    local b = den ~= 0 and num / den or 0
+    return my - b * mx, b
+end
+
+local World = {}
+World.__index = World
+W.World = World
+
+local function newTask(kind, quest)
+    return {id = 0, kind = kind, quest = quest, sites = {}, obj = nil, need = 0, unit = "", yields = {},
+        text = "", preds = {}, succs = {}, flag = ""}
+end
+
+local function newQuest(id)
+    return {id = id, tasks = {}, objs = {}, notes = {}}
+end
+
+local function newSite(x, y, zone, zx, zy, label, kind, ref)
+    return {idx = 0, x = x, y = y, zone = zone, zx = zx, zy = zy, label = label, kind = kind, ref = ref,
+        dungeon = 0, comp = {}, n = 1, spread = 0, level = 0, elite = false}
+end
+
+function W.New(data, opts)
+    assert(type(data) == "table" and data.quests, "World.New: data set missing")
+    opts = opts or {}
+    local self = setmetatable({}, World)
+    local race, class = opts.race or "orc", opts.class or "schamane"
+    self.raceBit = type(race) == "number" and race or W.RACES[race]
+    self.classBit = type(class) == "number" and class or W.CLASSES[class]
+    assert(self.raceBit and self.classBit, "World.New: unknown race or class")
+    self.zones = setOf(opts.zones or {14, 1637, 17})
+    self.sortOnly = opts.sortOnly and setOf(opts.sortOnly) or nil
+    self.maxQuestLevel = opts.maxQuestLevel or 20
+    self.withDungeons, self.withElite = opts.dungeons and true or false, opts.elite and true or false
+    self.data = data
+    self.build = tostring(data.game or "")
+    self.revision = data.revision
+    self.places, self.q, self.npcs, self.objects, self.items = data.places, data.quests, data.npcs, data.objects, data.items
+    self.travel = data.travel
+    self.sites, self.tasks, self.quests, self.questIds = {}, {}, {}, {}
+    self.skipped = {}
+    self.xpForLevel = {}
+    for level, xp in pairs(W.XP_FOR_LEVEL) do self.xpForLevel[level] = xp end
+    self.assumptions = {xp = {}, count = {}, yield = {}, talk = {}}
+    self.levelFixes = {}
+    self:_load()
+    self:_build()
+    return self
+end
+
+-- ------------------------------------------------------------------ loading
+function World:_load()
+    self.areaName = {}
+    for zid, z in pairs(self.data.zones) do
+        self.areaName[zid] = or2(or2(z.de, z.n), tostring(zid))
+    end
+    self.allIds = {}
+    for qid in pairs(self.q) do self.allIds[#self.allIds + 1] = qid end
+    table.sort(self.allIds)
+    self:_fitBounds()
+    local byLevel = {}
+    for _, rec in pairs(self.q) do
+        if truthy(rec.xp) then
+            local lvl = rec.l or 0
+            byLevel[lvl] = byLevel[lvl] or {}
+            table.insert(byLevel[lvl], rec.xp)
+        end
+    end
+    self.xpMedian = {}
+    for lvl, vals in pairs(byLevel) do
+        table.sort(vals)
+        local n = #vals
+        local m = floor(n / 2)                 -- 0-based middle, as in the prototype
+        if n % 2 == 1 then
+            self.xpMedian[lvl] = vals[m + 1]
+        else
+            self.xpMedian[lvl] = (vals[m] + vals[m + 1]) / 2
+        end
+    end
+end
+
+-- World rectangle of every zone, fitted from its places (zone percent against yards).
+function World:_fitBounds()
+    self.bounds = {}
+    for z in pairs(self.zones) do
+        local px, py, pwx, pwy, c = {}, {}, {}, {}, nil
+        for _, p in ipairs(self.places) do
+            if p.z == z and not truthy(p.d) then
+                px[#px + 1], py[#py + 1], pwx[#pwx + 1], pwy[#pwy + 1] = p.x, p.y, p.wx, p.wy
+                c = c or p.c
+            end
+        end
+        if #px >= 2 then
+            local maxx, bx = ols(py, pwx)
+            local maxy, by = ols(px, pwy)
+            self.bounds[z] = {maxx + 100 * bx, maxy + 100 * by, maxx, maxy, c}
+        end
+    end
+end
+
+function World:EstimateXp(level)
+    if self.xpMedian[level] then return self.xpMedian[level] end
+    local best, bestDist
+    for l in pairs(self.xpMedian) do
+        local dist = math.abs(l - level)
+        if not best or dist < bestDist or (dist == bestDist and l < best) then best, bestDist = l, dist end
+    end
+    return best and self.xpMedian[best] or 0
+end
+
+-- ------------------------------------------------------------------ names
+local function label(rec, fallback)
+    if rec then return or2(rec.de, rec.n) end
+    return fallback
+end
+
+function World:NpcName(id) return label(self.npcs[id], "NPC " .. id) end
+function World:ObjectName(id) return label(self.objects[id], "Objekt " .. id) end
+function World:ItemName(id) return label(self.items[id], "Gegenstand " .. id) end
+function World:QuestName(id) return label(self.q[id], "Quest " .. id) end
+
+-- ------------------------------------------------------------------ sites
+function World:_addSite(site)
+    local sites = self.sites
+    sites[#sites + 1] = site
+    site.idx = #sites
+    return site.idx
+end
+
+function World:_inside(pidx)
+    return self.zones[self.places[pidx].z] == true
+end
+
+function World:_levelRange(kind, id)
+    if kind ~= "n" then return nil end
+    local npc = self.npcs[id]
+    local lv = npc and npc.lv
+    if lv and #lv == 2 then return lv[1], lv[2] end
+    return nil
+end
+
+-- Site of a starter or finisher (an NPC or object).
+function World:_simpleSite(pidx, text, kind)
+    local key = "single|" .. pidx .. "|" .. text
+    if self._cache[key] then return self._cache[key] end
+    local p = self.places[pidx]
+    local s = newSite(p.wx, p.wy, p.z, p.x, p.y, text, kind, {"p", pidx})
+    s.dungeon = p.d or 0
+    self._cache[key] = self:_addSite(s)
+    return self._cache[key]
+end
+
+local function compLess(a, b)
+    if a.kind ~= b.kind then return a.kind < b.kind end
+    if a.id ~= b.id then return a.id < b.id end
+    return (a.count or 0) < (b.count or 0)
+end
+
+-- Site of an objective: a cluster of spawn points.
+function World:_areaSite(pidx, text)
+    local key = "area|" .. pidx .. "|" .. text
+    if self._cache[key] then return self._cache[key] end
+    local p = self.places[pidx]
+    local dungeon = p.d or 0
+    local s = newSite(p.wx, p.wy, p.z, p.x, p.y, text, truthy(dungeon) and "dungeon" or "area", {"p", pidx})
+    s.dungeon = dungeon
+    local comp = {}
+    for _, src in ipairs(p.s or {}) do
+        local kind, id = keyParts(src[1])
+        local cnt = src[2]
+        if truthy(dungeon) then cnt = or2(cnt, W.DUNGEON_SOURCE_COUNT) end
+        comp[#comp + 1] = {key = src[1], kind = kind, id = id, count = cnt}
+    end
+    table.sort(comp, compLess)
+    s.comp = comp
+    local n = p.n
+    if not truthy(n) then
+        if truthy(dungeon) then
+            n = 0
+            for _, c in ipairs(comp) do n = n + c.count end
+        else
+            n = 1
+        end
+        if not truthy(n) then n = 1 end
+    end
+    s.n = n
+    s.spread = p.r or 0
+    s.level = p.lv or 0
+    -- a creature with an implausible level span (Echeyakee 16-60): use its lower level
+    local wide = false
+    local spans = {}
+    for i, c in ipairs(comp) do
+        local lo, hi = self:_levelRange(c.kind, c.id)
+        spans[i] = lo and {lo, hi} or false
+        if lo and hi - lo > W.LEVEL_SPAN_MAX then wide = true end
+    end
+    if wide then
+        local tot, cnt = 0, 0
+        for i, c in ipairs(comp) do
+            local r = spans[i]
+            if r then
+                local lvl = (r[2] - r[1] > W.LEVEL_SPAN_MAX) and r[1] or (r[1] + r[2]) / 2
+                local weight = math.max(1, c.count or 0)
+                tot = tot + lvl * weight
+                cnt = cnt + weight
+            end
+        end
+        if cnt > 0 then
+            s.level = tot / cnt
+            self.levelFixes[comp[1].key] = true
+        end
+    end
+    s.elite = truthy(p.el) or truthy(dungeon)
+    self._cache[key] = self:_addSite(s)
+    return self._cache[key]
+end
+
+-- Sites of starters/finishers {{"n", id, {places}}, ...}. Returns the site ids and true if an entry exists.
+function World:_singleSites(entries)
+    local ids, found = {}, false
+    for _, ent in ipairs(entries or {}) do
+        if ent[1] == "n" or ent[1] == "o" then
+            found = true
+            local text = ent[1] == "n" and self:NpcName(ent[2]) or self:ObjectName(ent[2])
+            for _, pidx in ipairs(ent[3]) do
+                if self:_inside(pidx) then
+                    local sid = self:_simpleSite(pidx, text, ent[1] == "n" and "npc" or "obj")
+                    local present = false
+                    for _, have in ipairs(ids) do
+                        if have == sid then present = true; break end
+                    end
+                    if not present then ids[#ids + 1] = sid end
+                end
+            end
+        end
+    end
+    return ids, found
+end
+
+-- ------------------------------------------------------------------ quests
+-- true = candidate, false = silently ignored.
+function World:_candidate(rec)
+    local r, cl = rec.r or 0, rec.cl or 0
+    if truthy(r) and not sharesBit(r, self.raceBit) then return false end
+    if truthy(cl) and not sharesBit(cl, self.classBit) then return false end
+    local kinds = setOf(rec.k)
+    for ignored in pairs(W.IGNORED_KINDS) do
+        if kinds[ignored] then return false end
+    end
+    local z = rec.z
+    if z == W.SEASONAL_SORT or (kinds.event and (z or 0) < 0) then return false end
+    if self.sortOnly ~= nil and not self.sortOnly[z or false] then return false end
+    if z and self.zones[z] then return true end
+    for _, group in ipairs({rec.s or {}, rec.e or {}}) do
+        for _, ent in ipairs(group) do
+            for _, p in ipairs(ent[3]) do
+                if self:_inside(p) then return true end
+            end
+        end
+    end
+    for _, o in ipairs(rec.o or {}) do
+        for _, p in ipairs(o.p or {}) do
+            if self:_inside(p) then return true end
+        end
+    end
+    return false
+end
+
+local function contains(list, value)
+    for _, v in ipairs(list) do
+        if v == value then return true end
+    end
+    return false
+end
+
+function World:_build()
+    self._cache = {}
+    local wanted = {}
+    for _, qid in ipairs(self.allIds) do
+        if self:_candidate(self.q[qid]) then wanted[#wanted + 1] = qid end
+    end
+    local children = {}
+    for _, qid in ipairs(self.allIds) do
+        for _, c in ipairs(self.q[qid].ch or {}) do children[c] = qid end
+    end
+    local built = {}
+    for _, qid in ipairs(wanted) do
+        local quest, reason = self:_makeQuest(qid, self.q[qid], children)
+        if quest then
+            built[qid] = quest
+        elseif truthy(reason) then
+            self.skipped[qid] = reason
+        end
+    end
+    local changed = true
+    while changed do
+        changed = false
+        for _, qid in ipairs(wanted) do
+            local quest = built[qid]
+            if quest then
+                local bad
+                if truthy(quest.pre_group) and (function()
+                    for _, p in ipairs(quest.pre_group) do
+                        if not built[p] then return true end
+                    end
+                    return false
+                end)() then
+                    bad = "Vorquest fehlt im Plan"
+                elseif truthy(quest.pre_single) and (function()
+                    for _, p in ipairs(quest.pre_single) do
+                        if built[p] then return false end
+                    end
+                    return true
+                end)() then
+                    bad = "Vorquest fehlt im Plan"
+                elseif truthy(quest.parent) and not built[quest.parent] then
+                    bad = "Hauptquest fehlt im Plan"
+                end
+                if bad then
+                    local first
+                    if truthy(quest.pre_group) then first = quest.pre_group[1]
+                    elseif truthy(quest.pre_single) then first = quest.pre_single[1]
+                    else first = quest.parent end
+                    local why = self.skipped[first]
+                    self.skipped[qid] = bad .. (why and (" (" .. why .. ")") or "")
+                    built[qid] = nil
+                    changed = true
+                end
+            end
+        end
+    end
+    for _, qid in ipairs(wanted) do
+        local quest = built[qid]
+        if quest then
+            for _, other in ipairs(quest.excl or {}) do
+                if built[other] and other > qid then
+                    self.skipped[other] = "schließt sich mit " .. qid .. " aus"
+                    built[other] = nil
+                end
+            end
+        end
+    end
+    self.quests = built
+    for _, qid in ipairs(wanted) do
+        local quest = built[qid]
+        if quest then
+            self.questIds[#self.questIds + 1] = qid
+            local single = {}
+            for _, p in ipairs(quest.pre_single or {}) do
+                if built[p] then single[#single + 1] = p end
+            end
+            quest.pre_single = single
+            for _, t in ipairs(quest.tasks) do
+                self.tasks[#self.tasks + 1] = t
+                t.id = #self.tasks
+            end
+        end
+    end
+    self:_link()
+    local start = built[4641]
+    self.startSite = (start and start.accept.sites[1]) or 1
+    for _, qid in ipairs(self.questIds) do
+        for _, note in ipairs(built[qid].notes) do
+            local list = self.assumptions[note[1]]
+            list[#list + 1] = {qid, note[2]}
+        end
+    end
+end
+
+-- Returns the quest, or nil and the reason ("" = silently ignored).
+function World:_makeQuest(qid, rec, children)
+    local quest = newQuest(qid)
+    quest.name_en = rec.n or ""
+    quest.name = self:QuestName(qid)
+    quest.level, quest.req = rec.l or 1, rec.rl or 1
+    local kinds = setOf(rec.k)
+    quest.type = kinds.dungeon and 81 or (kinds.elite and 1 or 0)
+    quest.pre_group, quest.pre_single = rec.pg, rec.ps
+    quest.excl = rec.ex
+    quest.parent = or2(rec.pa, children[qid])
+    quest.zone = rec.z or 0
+    quest.class_quest = truthy(rec.cl)
+
+    -- accept
+    local acc = newTask("A", quest)
+    acc.sites = self:_singleSites(rec.s)
+    if #acc.sites == 0 then
+        for _, ent in ipairs(rec.s or {}) do
+            if ent[1] == "i" then
+                local ids = {}
+                for _, p in ipairs(ent[3]) do
+                    if self:_inside(p) then ids[#ids + 1] = self:_areaSite(p, self:ItemName(ent[2])) end
+                end
+                if #ids > 0 then
+                    acc.sites, acc.need, acc.unit = ids, 1.0, "item"
+                    acc.text = "Gegenstand finden: " .. self:ItemName(ent[2])
+                    acc.yields = self:_yields(ent[4] or {}, ids, nil)
+                    break
+                end
+            end
+        end
+    end
+    if #acc.sites == 0 then return nil, "" end                       -- starts outside the region
+    if quest.level > self.maxQuestLevel then
+        return nil, string.format("später (Queststufe %d)", quest.level)
+    end
+    if kinds.dungeon and not self.withDungeons then return nil, "Dungeonquest (Schalter aus)" end
+    if kinds.elite and not self.withElite then return nil, "Gruppenquest (Schalter aus)" end
+    quest.accept = acc
+
+    -- XP
+    if truthy(rec.xp) then
+        quest.xp = rec.xp
+    else
+        quest.xp = self:EstimateXp(quest.level)
+        quest.notes[#quest.notes + 1] = {"xp", string.format("Stufe %d: %d EP geschätzt", quest.level,
+            floor(quest.xp + 0.5))}
+    end
+
+    -- objectives
+    for _, o in ipairs(rec.o or {}) do
+        local t, reason = self:_objective(quest, o)
+        if reason then return nil, reason end
+    end
+
+    -- turn-in
+    local fin = newTask("T", quest)
+    local hasEnder
+    fin.sites, hasEnder = self:_singleSites(rec.e)
+    if hasEnder and #fin.sites == 0 then return nil, "führt aus dem Gebiet (Abgabe)" end
+    quest.turnin = fin
+    if not self.withDungeons then
+        local dungeon = false
+        for _, t in ipairs({acc, fin}) do
+            for _, s in ipairs(t.sites) do
+                if truthy(self.sites[s].dungeon) then dungeon = true end
+            end
+        end
+        for _, t in ipairs(quest.objs) do
+            for _, s in ipairs(t.sites) do
+                if truthy(self.sites[s].dungeon) then dungeon = true end
+            end
+        end
+        if dungeon then return nil, "Dungeonquest (Schalter aus)" end
+    end
+    quest.tasks = {acc}
+    for _, t in ipairs(quest.objs) do quest.tasks[#quest.tasks + 1] = t end
+    quest.tasks[#quest.tasks + 1] = fin
+    return quest
+end
+
+-- Yield per source key. `given` is the data set's {source: yield}. Missing ones are assumed.
+-- Returns the yields and the number of assumed ones.
+function World:_yields(given, siteIds, unit)
+    local out = {}
+    for k, v in pairs(given or {}) do
+        if v ~= nil and v > 0 then out[k] = v end
+    end
+    local keys = {}
+    for _, sid in ipairs(siteIds) do
+        for _, c in ipairs(self.sites[sid].comp) do keys[c.key] = c.kind end
+    end
+    local missing = 0
+    for key, kind in pairs(keys) do
+        if out[key] == nil then
+            if unit == "kill" or unit == "use" or unit == "object" then
+                out[key] = 1.0
+            else
+                out[key] = kind == "o" and W.ASSUMED_YIELD_OBJECT or W.ASSUMED_YIELD_NPC
+                missing = missing + 1
+            end
+        end
+    end
+    return out, missing
+end
+
+-- Adds the objective to the quest. Returns the task, or nil and a skip reason.
+function World:_objective(quest, o)
+    local typ = o.t
+    local ident = o.id
+    local talk = false
+    local unit, text
+    if typ == "rep" then
+        return nil, "Ziel braucht Ruf (nicht planbar)"
+    elseif typ == "hint" or typ == "explore" then
+        unit, text = "explore", or2(o.x, "Ort aufsuchen")
+    elseif typ == "kill" or typ == "use" then
+        unit, text = typ, self:NpcName(ident[2])
+        local npc = self.npcs[ident[2]]
+        local friendly = npc and npc.f == "H"
+        if typ == "kill" and friendly and not truthy(o.c) then
+            unit, talk = "use", true                                  -- "kill" a friendly NPC without a count: speak to him
+        end
+    elseif typ == "object" then
+        unit, text = "object", self:ObjectName(ident[2])
+    elseif typ == "item" then
+        unit, text = "item", self:ItemName(ident[2])
+    else
+        return nil, string.format("Ziel ohne Fundort in den Daten (%s)", tostring(typ))
+    end
+    local places = o.p or {}
+    if #places == 0 then
+        return nil, string.format("Ziel ohne Fundort in den Daten (%s)", tostring(text))
+    end
+    local inside = {}
+    for _, p in ipairs(places) do
+        if self:_inside(p) then inside[#inside + 1] = p end
+    end
+    if #inside == 0 then return nil, string.format("führt aus dem Gebiet (%s)", tostring(text)) end
+    local t = newTask("O", quest)
+    t.unit, t.text = unit, text
+    if unit == "explore" then
+        t.need = 1.0
+        for i = 1, math.min(3, #inside) do t.sites[i] = self:_areaSite(inside[i], text) end
+        for _, sid in ipairs(t.sites) do                              -- a mark, not a group of creatures
+            local s = self.sites[sid]
+            s.comp, s.n, s.level = {}, 1, 0.0
+        end
+    else
+        for i, p in ipairs(inside) do t.sites[i] = self:_areaSite(p, text) end
+        local missing
+        t.yields, missing = self:_yields(o.y, t.sites, unit)
+        if truthy(o.c) then
+            t.need = math.max(1, o.c)
+        elseif talk then
+            t.need = 1.0
+            quest.notes[#quest.notes + 1] = {"talk", text .. ": freundlicher NPC ohne Stückzahl, als Ansprechen (1×) gewertet"}
+        else
+            t.need = W.ASSUMED_COUNT
+            quest.notes[#quest.notes + 1] = {"count", string.format("%s: Stückzahl %d angenommen", text, W.ASSUMED_COUNT)}
+        end
+        if missing > 0 then
+            quest.notes[#quest.notes + 1] = {"yield", string.format("%s: Ausbeute bei %d Quellen angenommen", text, missing)}
+        end
+    end
+    t.obj = #quest.objs + 1
+    quest.objs[#quest.objs + 1] = t
+    return t
+end
+
+-- Precedence between tasks: accept < objectives < turn-in, prerequisite turn-in < accept, breadcrumbs, chains.
+function World:_link()
+    local tasks = self.tasks
+    local function edge(a, b)
+        a.succs[#a.succs + 1] = b.id
+        b.preds[#b.preds + 1] = a.id
+    end
+    local function reaches(a, b)
+        local seen, stack = {}, {a.id}
+        while #stack > 0 do
+            local cur = table.remove(stack)
+            if cur == b.id then return true end
+            for _, n in ipairs(tasks[cur].succs) do
+                if not seen[n] then
+                    seen[n] = true
+                    stack[#stack + 1] = n
+                end
+            end
+        end
+        return false
+    end
+    local quests = self.quests
+    for _, qid in ipairs(self.questIds) do
+        local quest = quests[qid]
+        for _, o in ipairs(quest.objs) do
+            edge(quest.accept, o)
+            edge(o, quest.turnin)
+        end
+        edge(quest.accept, quest.turnin)
+        for _, p in ipairs(quest.pre_group or {}) do
+            edge(quests[p].turnin, quest.accept)
+        end
+        if truthy(quest.pre_single) then
+            edge(quests[math.min(unpack(quest.pre_single))].turnin, quest.accept)
+        end
+        if truthy(quest.parent) then
+            edge(quests[quest.parent].accept, quest.accept)
+            edge(quest.turnin, quests[quest.parent].turnin)
+        end
+    end
+    -- breadcrumbs (bc/br) and next-in-chain (nx): the earlier quest is turned in before the later one is accepted;
+    -- an edge that would close a cycle is left out
+    local soft = {}
+    for _, qid in ipairs(self.questIds) do
+        local rec = self.q[qid]
+        for _, target in ipairs({rec.bc or false, rec.nx or false}) do      -- one quest each
+            if truthy(target) then soft[#soft + 1] = {qid, target} end
+        end
+        for _, source in ipairs(rec.br or {}) do soft[#soft + 1] = {source, qid} end
+    end
+    local seen = {}
+    for _, pair in ipairs(soft) do
+        local a, b = pair[1], pair[2]
+        local key = a .. ":" .. b
+        if not seen[key] and a ~= b and quests[a] and quests[b] then
+            seen[key] = true
+            local ta, tb = quests[a].turnin, quests[b].accept
+            if not contains(ta.succs, tb.id) and not reaches(tb, ta) then edge(ta, tb) end
+        end
+    end
+end
+
+-- The task of a quest by its stable key: kind "A" (accept), "T" (turn-in) or "O" with the objective index (1-based).
+function World:FindTask(questId, kind, obj)
+    local quest = self.quests[questId]
+    if not quest then return nil end
+    if kind == "A" then return quest.accept end
+    if kind == "T" then return quest.turnin end
+    return quest.objs[obj]
+end
+
+-- ------------------------------------------------------------------ travel helpers
+-- Flight masters and inns of the region: {{kind, npc, name, site, node}}. Adds their sites to world.sites.
+function World:Services()
+    local out = {}
+    for _, f in ipairs(self.travel.flight) do
+        local node, npc, pidx = f[1], f[2], f[3]
+        if self:_inside(pidx) and not truthy(self.places[pidx].d) then
+            local rec = self.travel.nodes[node] or {}
+            local name = string.match(or2(or2(rec.de, rec.n), self:NpcName(npc)), "^[^,]*")
+            local p = self.places[pidx]
+            local s = newSite(p.wx, p.wy, p.z, p.x, p.y, name, "flight", {"n", npc})
+            out[#out + 1] = {kind = "flight", npc = npc, name = name, site = self:_addSite(s), node = node}
+        end
+    end
+    for _, inn in ipairs(self.travel.inns) do
+        local npc, pidx = inn[1], inn[2]
+        if self:_inside(pidx) and not truthy(self.places[pidx].d) then
+            local p = self.places[pidx]
+            local name = self:NpcName(npc)
+            local s = newSite(p.wx, p.wy, p.z, p.x, p.y, name, "inn", {"n", npc})
+            out[#out + 1] = {kind = "inn", npc = npc, name = name, site = self:_addSite(s), node = 0}
+        end
+    end
+    return out
+end
+
+-- {[from node] = {[to node] = seconds}} for direct paths between the given nodes.
+function World:FlightSeconds(nodes)
+    local set = setOf(nodes)
+    local out = {}
+    for _, path in ipairs(self.travel.paths) do
+        local a, b, sec = path[1], path[2], path[3]
+        if set[a] and set[b] then
+            out[a] = out[a] or {}
+            out[a][b] = sec
+        end
+    end
+    return out
+end

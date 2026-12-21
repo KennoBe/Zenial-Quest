@@ -21,7 +21,7 @@ end
 local function items()
     local list = {}
     if not Q.route or (Q.status ~= "ready") then
-        local key = ({nodata = "nodata", nostart = "nostart", error = "error"})[Q.status] or "planning"
+        local key = ({nodata = "nodata", nostart = "nostart", toohigh = "toohigh", error = "error"})[Q.status] or "planning"
         list[1] = {kind = "text", text = L[key]}
         return list
     end

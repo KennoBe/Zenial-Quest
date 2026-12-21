@@ -3,7 +3,7 @@ local addonName, NS = ...
 -- Q.OnChange; it never calls the planner itself.
 --
 -- Q.status        "loading" | "planning" | "ready" | "nodata" (no data for the faction) | "nostart" (no start path
---                 for the race, e.g. Skyborne) | "error"
+--                 for the race, e.g. Skyborne) | "toohigh" (above the levels the path covers) | "error"
 -- Q.route         the Route (Logic/Route.lua) once planned: route.steps, route.offPath, route.seconds
 -- Q.Steps(), Q.Current(), Q.OffPath()
 -- Q.Option(key) / Q.SetOption(key, value)   goal ("schnell" | "komplett"), dungeons, elite, classQuests
@@ -103,6 +103,7 @@ local function planJob()
     local data = p.faction and NS.Data and NS.Data[p.faction]
     if not data then setStatus("nodata"); return end
     if not NS.Route.FindStart(p.faction, p.race) then setStatus("nostart"); return end
+    if (p.level or 1) > NS.Route.MAX_QUEST_LEVEL then Q.route = nil; setStatus("toohigh"); return end
     setStatus("planning")
     local tag = orderTag(data)
     local s = Q.db.settings
@@ -120,7 +121,8 @@ end
 
 local function updateJob()
     if not Q.route then return planJob() end
-    local state = readState(turnedIn)
+    local state, p = readState(turnedIn)
+    if (p.level or 1) > NS.Route.MAX_QUEST_LEVEL then Q.route = nil; setStatus("toohigh"); return end
     Q.route:Update(state)
     Q.char.order = Q.route:Keys()
     notify("update")

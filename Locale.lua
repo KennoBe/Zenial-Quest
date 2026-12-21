@@ -31,6 +31,7 @@ NS.Labels = {
     planning = tr("Pfad wird berechnet …", "Working out the path …"),
     nodata = tr("Keine Questdaten für diese Fraktion.", "No quest data for this faction."),
     nostart = tr("Für dieses Volk gibt es noch keinen Pfad.", "No path for this race yet."),
+    toohigh = tr("Der Pfad reicht bisher bis Stufe 20.", "The path goes up to level 20 so far."),
     error = tr("Der Pfad konnte nicht berechnet werden.", "The path could not be worked out."),
     done = tr("Alles im Gebiet erledigt.", "Everything in the region is done."),
     -- settings

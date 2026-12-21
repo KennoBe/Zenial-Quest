@@ -148,7 +148,7 @@ local function showStatus(frame, text)
     frame:SetHeight(64)
 end
 
-local STATUS_TEXT = {planning = "planning", loading = "planning", nodata = "nodata", nostart = "nostart", error = "error"}
+local STATUS_TEXT = {planning = "planning", loading = "planning", nodata = "nodata", nostart = "nostart", toohigh = "toohigh", error = "error"}
 
 function UI.RefreshStepBar()
     if not Q.db then return end

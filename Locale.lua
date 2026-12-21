@@ -46,6 +46,14 @@ NS.Labels = {
     waypoint = tr("Wegpunkt", "Waypoint"),
     path = tr("Pfad", "Path"),
     offPath = tr("Nicht im Pfad", "Not in the path"),
+    -- UI/StepBar.lua, UI/PathWindow.lua, UI/Settings.lua
+    settings = tr("Einstellungen", "Settings"),
+    showStepBar = tr("Schrittleiste anzeigen", "Show step bar"),
+    showMapLine = tr("Pfad auf der Weltkarte", "Path on the world map"),
+    openPath = tr("Pfad öffnen", "Open path"),
+    pathTime = tr("Dauer %d:%02d h", "Time %d:%02d h"),
+    pathEnd = tr("am Ende Stufe %.1f", "level %.1f at the end"),
+    pathEmpty = tr("Der Pfad ist leer.", "The path is empty."),
 }
 local L = NS.Labels
 

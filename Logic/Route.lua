@@ -168,13 +168,14 @@ function Route:_missing(seq)
     local tasks, have = self.world.tasks, {}
     for _, tid in ipairs(seq) do have[tasks[tid].quest.id] = true end
     local input, log = self.input, self.state.log or {}
+    -- the start path of the goal, not the saved order: a quest the player took back is missing from the saved order
     local fromStart = {}
-    for _, tid in ipairs(self:_fromKeys(self.base)) do fromStart[tasks[tid].quest.id] = true end
+    for _, tid in ipairs(self:_fromKeys(self:_startSteps())) do fromStart[tasks[tid].quest.id] = true end
     local out = {}
     for _, quest in ipairs(self.planner:_order()) do
         local qid = quest.id
         if not have[qid] and not (input.skipQuests or {})[qid] then
-            local want = input.goal == "komplett" or log[qid] or quest.class_quest or quest.type ~= 0
+            local want = input.goal == "komplett" or fromStart[qid] or log[qid] or quest.class_quest or quest.type ~= 0
             -- a quest the start path left out (goal schnell drops slow ones) stays out unless it is in the log
             if fromStart[qid] == nil and self.slow[qid] and not log[qid] then want = false end
             if want then out[#out + 1] = quest end
@@ -196,13 +197,18 @@ function Route:_insert(seq, quests)
     return seq
 end
 
+-- Steps of the start path of the goal.
+function Route:_startSteps()
+    local goals = self.start and self.start.goals
+    local path = goals and (goals[self.input.goal] or goals.schnell)
+    return path and path.steps or {}
+end
+
 -- The base order: the saved one, else the start path of the goal.
 function Route:_base()
     local input = self.input
     if input.order and #input.order > 0 then return input.order end
-    local goals = self.start and self.start.goals
-    local path = goals and (goals[input.goal] or goals.schnell)
-    return path and path.steps or {}
+    return self:_startSteps()
 end
 
 -- Quests of the world that the start path of goal "schnell" left out on purpose (slower than grinding).

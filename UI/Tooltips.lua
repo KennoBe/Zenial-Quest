@@ -49,6 +49,12 @@ local function build()
         elseif step.kind == "O" then
             local target = task and task.target
             if type(target) == "table" then add(list, target[1], target[2], step, "goal") end
+            if type(target) == "table" and target[1] == "i" and type(task.yields) == "table" then
+                for key, yield in pairs(task.yields) do                -- the creatures that drop the item
+                    local npc = type(key) == "string" and tonumber(key:match("^n(%d+)$"))
+                    if npc and type(yield) == "number" and yield > 0 then add(list, "n", npc, step, "goal") end
+                end
+            end
         end
     end
     index, indexSteps, dirty = list, steps, false

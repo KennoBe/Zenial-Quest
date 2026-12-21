@@ -17,6 +17,7 @@ local L = {
 }
 
 local MAX_TARGETS, MAX_ITEMS, SCAN_STEPS = 3, 3, 8
+local MAX_DROPPERS = 2          -- creatures named for one collect objective
 local PAD, GAP, HEIGHT = 4, 4, 58
 local TARGET_W, ITEM_W, ICON = 64, 40, 36
 local QUEST_CLASS = 12
@@ -52,25 +53,46 @@ local function npcOf(target)
     if type(target) == "table" and target[1] == "n" and type(target[2]) == "number" then return target[2] end
 end
 
--- Up to three creatures / NPCs from the first steps, unique by npc id; the first step may also name an NPC to talk to.
+-- Creatures that drop the item of an objective, the best yield first (task.yields: "n123" = chance per kill).
+local function droppersOf(task)
+    local out = {}
+    if type(task) ~= "table" or type(task.yields) ~= "table" then return out end
+    for key, yield in pairs(task.yields) do
+        local id = type(key) == "string" and tonumber(key:match("^n(%d+)$"))
+        if id and type(yield) == "number" and yield > 0 then out[#out + 1] = {id = id, yield = yield} end
+    end
+    table.sort(out, function(a, b) if a.yield ~= b.yield then return a.yield > b.yield end return a.id < b.id end)
+    local ids = {}
+    for i = 1, math.min(#out, MAX_DROPPERS) do ids[i] = out[i].id end
+    return ids
+end
+
+-- Up to three creatures / NPCs from the first steps, unique by npc id: the creature of a kill objective, the creatures
+-- that drop the item of a collect objective; the first step may also name an NPC to talk to.
 local function collectTargets()
     local list, byNpc = {}, {}
     local steps = Q.Steps()
+    local function add(npc, talk, step)
+        if not npc or byNpc[npc] or #list >= MAX_TARGETS then return end
+        local entry = {npc = npc, talk = talk, step = step}
+        list[#list + 1] = entry
+        byNpc[npc] = entry
+        entry.mark = not talk and MARKS[#list] or nil
+        entry.name = Tx.TargetName({"n", npc})
+    end
     for i = 1, math.min(#steps, SCAN_STEPS) do
         if #list >= MAX_TARGETS then break end
         local step = steps[i]
-        local npc, talk
         if step.kind == "O" then
-            npc = npcOf(step.task and step.task.target)
+            local target = step.task and step.task.target
+            local npc = npcOf(target)
+            if npc then
+                add(npc, nil, step)
+            elseif type(target) == "table" and target[1] == "i" then
+                for _, id in ipairs(droppersOf(step.task)) do add(id, nil, step) end
+            end
         elseif (step.kind == "A" or step.kind == "T") and i == 1 then
-            npc, talk = npcOf(step.site and step.site.who), true
-        end
-        if npc and not byNpc[npc] then
-            local entry = {npc = npc, talk = talk, step = step}
-            list[#list + 1] = entry
-            byNpc[npc] = entry
-            entry.mark = not talk and MARKS[#list] or nil
-            entry.name = Tx.TargetName({"n", npc})
+            add(npcOf(step.site and step.site.who), true, step)
         end
     end
     return list, byNpc

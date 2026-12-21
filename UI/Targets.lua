@@ -241,6 +241,14 @@ function Strip.Place()
     strip:SetFrameLevel((call(window.GetFrameLevel, window) or 1) + 5)
 end
 
+-- The step window keeps room for the strip under its header: it lays out anew whenever the strip height changes (the
+-- strip fills after the window drew, e.g. on bag updates or after combat).
+local function setHeight(h)
+    if h == appliedHeight then return end
+    appliedHeight = h
+    if UI.RefreshStepBar then pcall(UI.RefreshStepBar) end
+end
+
 local function apply()
     if not (strip and window) then return end
     if inCombat() then pending = true; return end
@@ -258,7 +266,7 @@ local function apply()
     if #list == 0 or not windowShown then
         for _, b in ipairs(targetButtons) do b:Hide() end
         for _, b in ipairs(itemButtons) do b:Hide() end
-        strip:Hide(); appliedHeight = 0
+        strip:Hide(); setHeight(0)
         return
     end
     local x, nt, ni = PAD, 0, 0
@@ -289,9 +297,9 @@ local function apply()
     for i = nt + 1, #targetButtons do targetButtons[i]:Hide() end
     for i = ni + 1, #itemButtons do itemButtons[i]:Hide() end
     strip:SetSize(x - GAP + PAD, HEIGHT)
-    appliedHeight = HEIGHT
     Strip.Place()
     strip:Show()
+    setHeight(HEIGHT)
 end
 
 local function build()

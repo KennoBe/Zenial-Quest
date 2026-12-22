@@ -35,11 +35,26 @@ W.CLASSES = {krieger = 1, paladin = 2, jaeger = 4, schurke = 8, priester = 16, s
 -- A place of the data set is an array (see the data file header and zenialquest_data.py).
 local PL_Z, PL_X, PL_Y, PL_WX, PL_WY, PL_S, PL_N, PL_R, PL_LV, PL_EL, PL_D = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
 
-W.ASSUMED_COUNT = 8           -- objective without a count in the data set
+-- Objective without a count in the data set. Medians of the objectives WITH a count (both factions, 8 947 objectives;
+-- measured with _dev/tools: single = one place with one spawn and at most one source):
+--   single creature/object/item source:  1  (kill 87 % of 276, object 100 % of 114, item 93 % of 905 are exactly 1)
+--   other items:                         4  (median of 2 522, mean 6.8; per spawn class 1 to 6)
+--   other creatures, 2 to 5 spawns:      2  (median of 58)
+--   other creatures (6+ spawns), objects: 8 (median of kills 8, 6+ spawns 8 to 10; objects: only 4 with a count, kept)
+-- W.ASSUME_BY_SPAWNS = false gives the flat ASSUMED_COUNT for everything (the parity tests against the prototype).
+W.ASSUMED_COUNT = 8
+W.ASSUMED_COUNT_SINGLE = 1
+W.ASSUMED_COUNT_ITEM = 4
+W.ASSUMED_COUNT_FEW = 2
+W.FEW_SPAWNS = 5
+W.CREATURE_BAND = true        -- the level band of a world counts the creatures of a quest too (_creatureLevel)
+W.BAND_TOP = 60
+W.ASSUME_BY_SPAWNS = true
 W.ASSUMED_YIELD_NPC = 0.35    -- drop chance of an item from a creature, when unknown
 W.ASSUMED_YIELD_OBJECT = 1.0  -- items from an object, when unknown
 W.DUNGEON_SOURCE_COUNT = 5    -- spawn weight per source at a dungeon site (the data set has 0 there)
 W.SEASONAL_SORT = -22         -- quest sort "seasonal": never part of a path
+W.MAX_CREATURE_LEVEL = 63     -- the data set holds 9999 for "??": above this a creature or place level is unknown
 W.LEVEL_SPAN_MAX = 8          -- a creature level span wider than this is replaced by its lower level
 -- Kinds that never become part of a path.
 W.IGNORED_KINDS = {pvp = true, raid = true, ["repeat"] = true, skill = true, rep = true, spell = true}
@@ -140,6 +155,7 @@ function W.New(data, opts)
     self.withDungeons, self.withElite = opts.dungeons and true or false, opts.elite and true or false
     self.completed = opts.completed or {}
     self.active = opts.active or {}
+    self.counts = opts.counts or {}
     self.data = data
     self.build = tostring(data.game or "")
     self.revision = data.revision
@@ -332,7 +348,7 @@ function World:_levelRange(kind, id)
     if kind ~= "n" then return nil end
     local npc = self.npcs[id]
     local lv = npc and npc.lv
-    if lv and #lv == 2 then return lv[1], lv[2] end
+    if lv and #lv == 2 and lv[1] <= W.MAX_CREATURE_LEVEL and lv[2] <= W.MAX_CREATURE_LEVEL then return lv[1], lv[2] end
     return nil
 end
 
@@ -354,8 +370,9 @@ local function compLess(a, b)
 end
 
 -- Site of an objective: a cluster of spawn points.
-function World:_areaSite(pidx, text)
-    local key = "area|" .. pidx .. "|" .. text
+-- `qlevel` (the quest's level) is the last resort for a place whose creature levels are all unknown.
+function World:_areaSite(pidx, text, qlevel)
+    local key = "area|" .. pidx .. "|" .. text .. "|" .. tostring(qlevel)
     if self._cache[key] then return self._cache[key] end
     local p = self.places[pidx]
     local dungeon = p[PL_D] or 0
@@ -384,6 +401,17 @@ function World:_areaSite(pidx, text)
     s.n = n
     s.spread = p[PL_R] or 0
     s.level = p[PL_LV] or 0
+    if s.level > W.MAX_CREATURE_LEVEL then              -- averaged from unknown levels (9999): the known creatures, else the quest
+        local tot, cnt = 0, 0
+        for _, c in ipairs(comp) do
+            local lo, hi = self:_levelRange(c.kind, c.id)
+            if lo then
+                local weight = math.max(1, c.count or 0)
+                tot, cnt = tot + (lo + hi) / 2 * weight, cnt + weight
+            end
+        end
+        s.level = cnt > 0 and tot / cnt or math.min(qlevel or 0, W.MAX_CREATURE_LEVEL)
+    end
     -- a creature with an implausible level span (Echeyakee 16-60): use its lower level
     local wide = false
     local spans = {}
@@ -635,7 +663,7 @@ function World:_makeQuest(qid, rec, children)
             if ent[1] == "i" then
                 local ids = {}
                 for _, p in ipairs(ent[3]) do
-                    if self:_inside(p) then ids[#ids + 1] = self:_areaSite(p, self:ItemName(ent[2])) end
+                    if self:_inside(p) then ids[#ids + 1] = self:_areaSite(p, self:ItemName(ent[2]), quest.level) end
                 end
                 if #ids > 0 then
                     acc.sites, acc.need, acc.unit = ids, 1.0, "item"
@@ -648,9 +676,12 @@ function World:_makeQuest(qid, rec, children)
         end
     end
     if #acc.sites == 0 then return nil, "" end                       -- starts outside the region
-    if quest.level < self.minQuestLevel and not self.neededLow[qid] and not self.active[qid] then return nil, "" end
-    if quest.level > self.maxQuestLevel then
-        return nil, string.format("später (Queststufe %d)", quest.level), "level", quest.level
+    -- the band looks at the quest and at its creatures; a quest in the log is planned whatever its level
+    local band = quest.level
+    if not self.active[qid] and W.CREATURE_BAND then band = math.max(band, math.min(self:_creatureLevel(rec), W.BAND_TOP)) end
+    if band < self.minQuestLevel and not self.neededLow[qid] and not self.active[qid] then return nil, "" end
+    if band > self.maxQuestLevel then
+        return nil, string.format("später (Queststufe %d)", band), "level", band
     end
     if kinds.dungeon and not self.withDungeons then return nil, "Dungeonquest (Schalter aus)", "dungeon" end
     if kinds.elite and not self.withElite then return nil, "Gruppenquest (Schalter aus)", "elite" end
@@ -724,7 +755,55 @@ function World:_yields(given, siteIds, unit)
     return out, missing
 end
 
+-- Count assumed for an objective whose count the data set lacks (see W.ASSUMED_COUNT). `places` are ALL places of the
+-- objective (also those outside the zones): a single source with a single spawn means one creature, object or item.
+function World:_assumedCount(unit, places)
+    if not W.ASSUME_BY_SPAWNS then return W.ASSUMED_COUNT end
+    local spawns, keys, nkeys = 0, {}, 0
+    for _, p in ipairs(places) do
+        local pl = self.places[p]
+        spawns = spawns + (truthy(pl[PL_N]) and pl[PL_N] or 1)
+        local src = pl[PL_S] or {}
+        for i = 1, #src, 2 do
+            if not keys[src[i]] then keys[src[i]] = true; nkeys = nkeys + 1 end
+        end
+    end
+    if spawns == 1 and nkeys <= 1 then return W.ASSUMED_COUNT_SINGLE end
+    if unit == "item" then return W.ASSUMED_COUNT_ITEM end
+    if unit == "kill" and spawns <= W.FEW_SPAWNS then return W.ASSUMED_COUNT_FEW end
+    return W.ASSUMED_COUNT
+end
+
 -- Adds the objective to the quest. Returns the task, or nil and a skip reason.
+-- A "kill" of an NPC friendly to the character's faction ("H", "A" or both, "AH") without a count: speak to him.
+function World:_talks(o)
+    if o.t ~= "kill" or truthy(o.c) then return false end
+    local npc = self.npcs[o.id]
+    return npc ~= nil and npc.f ~= nil and string.find(npc.f, self.data.faction or "H", 1, true) ~= nil
+end
+
+-- Level the character needs for the creatures of a quest (0 = none or unknown): of every objective its weakest place in
+-- reach, of those the highest. A quest of level 48 with creatures of level 55 belongs in a later part of the path.
+W.MOB_ABOVE = 2              -- as Planner MAX_MOB_ABOVE
+function World:_creatureLevel(rec)
+    local need = 0
+    for _, o in ipairs(rec.o or {}) do
+        if (o.t == "kill" or o.t == "item") and not self:_talks(o) then
+            local weakest
+            for _, pidx in ipairs(o.p or {}) do
+                local p = self.places[pidx]
+                local level = p[PL_LV] or 0
+                if self:_within(pidx) and not truthy(p[PL_D]) then
+                    if level <= 0 or level > W.MAX_CREATURE_LEVEL then weakest = 0; break end      -- no creature, or unknown
+                    if weakest == nil or level < weakest then weakest = level end
+                end
+            end
+            if weakest and weakest > 0 then need = math.max(need, math.ceil(weakest) - W.MOB_ABOVE) end
+        end
+    end
+    return need
+end
+
 function World:_objective(quest, o)
     local typ = o.t
     local ident = o.id                                               -- the id number (kind follows from the type)
@@ -736,11 +815,7 @@ function World:_objective(quest, o)
         unit, text = "explore", or2(o.x, "Ort aufsuchen")
     elseif typ == "kill" or typ == "use" then
         unit, text = typ, self:NpcName(ident)
-        local npc = self.npcs[ident]
-        local friendly = npc and npc.f == "H"
-        if typ == "kill" and friendly and not truthy(o.c) then
-            unit, talk = "use", true                                  -- "kill" a friendly NPC without a count: speak to him
-        end
+        if self:_talks(o) then unit, talk = "use", true end
     elseif typ == "object" then
         unit, text = "object", self:ObjectName(ident)
     elseif typ == "item" then
@@ -764,23 +839,26 @@ function World:_objective(quest, o)
     end
     if unit == "explore" then
         t.need = 1.0
-        for i = 1, math.min(3, #inside) do t.sites[i] = self:_areaSite(inside[i], text) end
+        for i = 1, math.min(3, #inside) do t.sites[i] = self:_areaSite(inside[i], text, quest.level) end
         for _, sid in ipairs(t.sites) do                              -- a mark, not a group of creatures
             local s = self.sites[sid]
             s.comp, s.n, s.level = {}, 1, 0.0
         end
     else
-        for i, p in ipairs(inside) do t.sites[i] = self:_areaSite(p, text) end
+        for i, p in ipairs(inside) do t.sites[i] = self:_areaSite(p, text, quest.level) end
         local missing
         t.yields, missing = self:_yields(o.y, t.sites, unit)
+        local learned = self.counts[quest.id .. ":" .. (#quest.objs + 1)]      -- what the log of the account showed
         if truthy(o.c) then
             t.need = math.max(1, o.c)
         elseif talk then
             t.need = 1.0
             quest.notes[#quest.notes + 1] = {"talk", text .. ": freundlicher NPC ohne Stückzahl, als Ansprechen (1×) gewertet"}
+        elseif type(learned) == "number" and learned > 0 then
+            t.need = learned
         else
-            t.need = W.ASSUMED_COUNT
-            quest.notes[#quest.notes + 1] = {"count", string.format("%s: Stückzahl %d angenommen", text, W.ASSUMED_COUNT)}
+            t.need = self:_assumedCount(unit, places)
+            quest.notes[#quest.notes + 1] = {"count", string.format("%s: Stückzahl %d angenommen", text, t.need)}
         end
         if missing > 0 then
             quest.notes[#quest.notes + 1] = {"yield", string.format("%s: Ausbeute bei %d Quellen angenommen", text, missing)}

@@ -1278,3 +1278,118 @@ function Planner:Select(seq, target, opts)
     table.sort(dropped)
     return seq, best, dropped
 end
+
+-- ------------------------------------------------------------------ continent change (offline tools)
+-- Cost of changing the continent between two sections (used by _dev/tools/zenialquest_blocks.py and _eval.py, which must
+-- compute the same): the way from the character to the departure of a ship or zeppelin (on foot, by the known flight
+-- points or by a ready hearthstone, whatever is fastest) + the wait for the boat + the ride (seconds of
+-- data.travel.transports). The way from the arrival to the first place is NOT part of it: the next section starts at
+-- the arrival and its simulation walks it.
+P.TRANSPORT_WAIT = 150.0     -- assumed mean wait for a ship or zeppelin (the data holds only the ride; cycles of 3 to 6 minutes)
+P.CROSSING_FALLBACK = 1800.0 -- without any transport between the two continents in the data set
+
+local netCache = setmetatable({}, {__mode = "k"})
+
+-- Flight points of the continent the character knows: list of {node, x, y} and the shortest flight times between them.
+local function flightNet(data, known, cont)
+    local direct = netCache[data]
+    if not direct then
+        direct = {}
+        for _, path in ipairs(data.travel.paths) do
+            direct[path[1]] = direct[path[1]] or {}
+            direct[path[1]][path[2]] = path[3]
+        end
+        netCache[data] = direct
+    end
+    local list = {}
+    for _, f in ipairs(data.travel.flight) do
+        local pl = data.places[f[3]]
+        local zone = pl and data.zones[pl[1]]
+        if known and known[f[1]] and zone and zone.c == cont then list[#list + 1] = {node = f[1], x = pl[4], y = pl[5]} end
+    end
+    local m = {}
+    for i, a in ipairs(list) do
+        m[i] = {}
+        for j, b in ipairs(list) do
+            m[i][j] = (i == j) and 0.0 or (direct[a.node] and direct[a.node][b.node]) or nil
+        end
+    end
+    for k = 1, #list do
+        for i = 1, #list do
+            local mik = m[i][k]
+            if mik then
+                for j = 1, #list do
+                    local mkj = m[k][j]
+                    if mkj and (m[i][j] == nil or mik + mkj < m[i][j]) then m[i][j] = mik + mkj end
+                end
+            end
+        end
+    end
+    return {list = list, m = m}
+end
+
+-- Seconds from (ax, ay) to (bx, by) on one continent: on foot or by the known flight points (rules of Planner:Travel).
+local function travelSecs(net, ax, ay, bx, by)
+    local run = hypot(ax - bx, ay - by) * DETOUR / RUN_SPEED
+    if run < 150.0 or #net.list < 2 then return run end
+    local best = run
+    for i, a in ipairs(net.list) do
+        local sai = hypot(ax - a.x, ay - a.y) * DETOUR / RUN_SPEED
+        if sai < best then
+            for j, b in ipairs(net.list) do
+                local mij = net.m[i][j]
+                if i ~= j and mij then
+                    local c = sai + mij + hypot(b.x - bx, b.y - by) * DETOUR / RUN_SPEED + FLIGHT_OVERHEAD
+                    if c < best then best = c end
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- The best ship or zeppelin from continent `from` to `to` for a character in `state` ({x, y, nodes, bind, hearthIn}, as
+-- Planner:Simulate returns it), who wants to get to the world position (tx, ty) on the other continent. The best one
+-- minimises leg + wait + ride + the way from its arrival to (tx, ty). Returns {secs = leg + wait + ride, leg, ride, x, y
+-- (the arrival), hearth (true when the hearthstone is used for the leg), hearthIn (cooldown left on arrival), transport
+-- (index in data.travel.transports)}. Without a connection in the data: the fallback seconds, standing at (tx, ty).
+function P.Crossing(data, state, from, to, tx, ty)
+    local netFrom, netTo = flightNet(data, state.nodes, from), flightNet(data, state.nodes, to)
+    local inn
+    if state.bind and (state.hearthIn or 0) <= 0 then
+        for _, i in ipairs(data.travel.inns) do
+            local pl = data.places[i[2]]
+            local zone = pl and data.zones[pl[1]]
+            if i[1] == state.bind and zone and zone.c == from then inn = pl end
+        end
+    end
+    local best
+    for index, t in ipairs(data.travel.transports or {}) do
+        for _, pair in ipairs({{t[4], t[5]}, {t[5], t[4]}}) do
+            local a, b = data.places[pair[1]], data.places[pair[2]]
+            local za, zb = a and data.zones[a[1]], b and data.zones[b[1]]
+            if za and zb and za.c == from and zb.c == to then
+                local leg, hearth = 0.0, false
+                if state.x and state.y then leg = travelSecs(netFrom, state.x, state.y, a[4], a[5]) end
+                if inn then
+                    local alt = HEARTH_CAST + travelSecs(netFrom, inn[4], inn[5], a[4], a[5])
+                    if alt < leg - HEARTH_MIN_SAVING then leg, hearth = alt, true end
+                end
+                local secs = leg + P.TRANSPORT_WAIT + t[3]
+                local total = secs + travelSecs(netTo, b[4], b[5], tx, ty)
+                if not best or total < best.total then
+                    best = {total = total, secs = secs, leg = leg, ride = t[3], x = b[4], y = b[5], hearth = hearth,
+                        transport = index}
+                end
+            end
+        end
+    end
+    if not best then
+        return {secs = P.CROSSING_FALLBACK, leg = 0.0, ride = P.CROSSING_FALLBACK, x = tx, y = ty, hearth = false,
+            hearthIn = max(0.0, (state.hearthIn or 0.0) - P.CROSSING_FALLBACK)}
+    end
+    best.hearthIn = best.hearth and max(0.0, HEARTH_COOLDOWN - (best.secs - HEARTH_CAST))
+        or max(0.0, (state.hearthIn or 0.0) - best.secs)
+    best.total = nil
+    return best
+end

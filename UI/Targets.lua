@@ -1,6 +1,7 @@
 local _, NS = ...
 -- Target strip inside the card of the current step: one row per creature / NPC the next steps need (raid symbol, name,
--- drop chance, distance to the nearest place) and a row of squares for usable quest items from the bags. A click on a
+-- drop chance, distance to the nearest place) and a row of squares for the use items of the quests of the next steps
+-- and of the quests in the log that belong to the character's zone. A click on a
 -- target row targets the unit and gives a wanted creature its raid mark; nothing is marked by hovering or by nameplates
 -- (the owner's choice). The mark is the secure macro's own /tm line: addon code must not call SetRaidTarget in Forever
 -- (blocked action). The strip and its secure buttons hang on UIParent, never on the step window: a frame with a
@@ -27,7 +28,6 @@ local ROW_H, ROW_GAP, MORE_H = 24, 2, 14     -- target rows one under the other,
 local MODEL, EDGE_PAD, CHANCE_W, DIST_W = 22, 2, 36, 46   -- portrait, inner space, the two numbers at the right
 local SECTION_GAP, ITEM_SIZE, ITEM_GAP = 4, 30, 4
 local DIM_BELOW = 0.15          -- a creature that drops the item this rarely is shown dimmed
-local QUEST_CLASS = 12
 -- first target star, then circle, diamond, triangle, moon
 local MARKS = {1, 2, 3, 4, 5}
 
@@ -136,30 +136,61 @@ local function stepItems()
     return ids
 end
 
--- The use item the game names for each quest of the first steps that is in the log (the quest log's special item,
--- the one Blizzard's tracker shows a button for): {[itemID] = true}.
-local function logItems()
-    local ids, wantedQuests = {}, {}
+-- Quests of the first steps: {[qid] = true}.
+local function stepQuests()
+    local out = {}
     local steps = Q.Steps()
     for i = 1, math.min(#steps, ITEM_SCAN_STEPS) do
         local qid = steps[i].quest
-        if qid and qid > 0 then wantedQuests[qid] = true end
+        if qid and qid > 0 then out[qid] = true end
     end
-    if not next(wantedQuests) then return ids end
+    return out
+end
+
+-- Zone of the data set the character stands in, nil when unknown.
+local function hereZone(data)
+    local mapID = A.Position()
+    return data and mapID and NS.Route and NS.Route.DataZone(data, mapID) or nil
+end
+
+-- Whether a quest of the data set belongs to the zone: its quest zone, or a place of one of its objectives.
+local function inZone(data, qid, zone)
+    local rec = data.quests and data.quests[qid]
+    if type(rec) ~= "table" then return false end
+    if rec.z == zone then return true end
+    for _, o in ipairs(rec.o or {}) do
+        for _, p in ipairs(o.p or {}) do
+            local place = data.places and data.places[p]
+            if place and place[1] == zone then return true end
+        end
+    end
+    return false
+end
+
+-- The use item the game names for the quests in the log (the quest log's special item, the one Blizzard's tracker
+-- shows a button for), only those of the first steps (rank 1) and those of the character's zone (rank 2):
+-- {[itemID] = rank}.
+local function logItems(fromSteps)
+    local ids = {}
     local log = C_QuestLog
     local shown = log and call(log.GetNumQuestLogEntries)
+    if (tonumber(shown) or 0) < 1 then return ids end
+    local data = Q.Data and Q.Data()
+    local zone = hereZone(data)
     for index = 1, tonumber(shown) or 0 do                  -- the log by index: no lookup function is needed
         local info = call(log.GetInfo, index)
-        if type(info) == "table" and not info.isHeader and wantedQuests[info.questID] then
+        local qid = type(info) == "table" and not info.isHeader and info.questID
+        local rank = qid and (fromSteps[qid] and 1 or (zone and inZone(data, qid, zone) and 2))
+        if rank then
             local link = call(GetQuestLogSpecialItemInfo, index)
             local id = type(link) == "string" and tonumber(link:match("item:(%d+)"))
-            if id then ids[id] = true end
+            if id and (ids[id] or 3) > rank then ids[id] = rank end
         end
     end
     return ids
 end
 
--- Item ids in the bags, each once; quest[id] = true when the game marks the item as a quest item.
+-- Item ids in the bags, each once; questOf[id] = the quest the game names for the item (a quest item of a quest).
 -- Item functions: the client may only have them in C_Item (the old globals are gone there), older ones only globally.
 local function itemSpell(id)
     return call(C_Item and C_Item.GetItemSpell, id) or call(GetItemSpell, id)
@@ -183,7 +214,9 @@ local function bagItemIds()
             if id and not seen[id] then
                 seen[id] = true; ids[#ids + 1] = id
                 local info = call(questOf, bag, slot)
-                if type(info) == "table" and info.isQuestItem == true then quest[id] = true end
+                if type(info) == "table" and info.isQuestItem == true and tonumber(info.questID) then
+                    quest[id] = tonumber(info.questID)
+                end
             end
         end
     end
@@ -201,21 +234,26 @@ local function collectItems()
     for _, ev in ipairs(first and first.before or {}) do
         if ev.e == "hearth" and A.HearthIn() then list[1] = {id = A.HEARTHSTONE, icon = itemIcon(A.HEARTHSTONE)}; break end
     end
-    local named, fromLog = stepItems(), logItems()
-    local ids, questItem = bagItemIds()
-    -- the quest's own use item first, then the other usable quest items
-    table.sort(ids, function(a, b)
-        if (fromLog[a] or false) ~= (fromLog[b] or false) then return fromLog[a] == true end
+    -- only items of quests that matter now: the quests of the next steps, then those of the zone; no other bag items
+    local fromSteps = stepQuests()
+    local named, fromLog = stepItems(), logItems(fromSteps)
+    local ids, questOf = bagItemIds()
+    local function rank(id)
+        if fromLog[id] then return fromLog[id] end
+        if named[id] or (questOf[id] and fromSteps[questOf[id]]) then return 1 end
+        return nil
+    end
+    local ranked = {}
+    for _, id in ipairs(ids) do
+        if id ~= A.HEARTHSTONE and rank(id) and itemSpell(id) then ranked[#ranked + 1] = id end
+    end
+    table.sort(ranked, function(a, b)
+        if rank(a) ~= rank(b) then return rank(a) < rank(b) end
         return a < b
     end)
-    for _, id in ipairs(ids) do
+    for _, id in ipairs(ranked) do
         if #list >= MAX_ITEMS then break end
-        if itemSpell(id) then
-            local classID = select(6, itemInstant(id))
-            if id ~= A.HEARTHSTONE and (fromLog[id] or named[id] or questItem[id] or classID == QUEST_CLASS) then
-                list[#list + 1] = {id = id, icon = itemIcon(id)}
-            end
-        end
+        list[#list + 1] = {id = id, icon = itemIcon(id)}
     end
     return list
 end

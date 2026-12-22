@@ -158,6 +158,7 @@ function P.New(world, opts)
     self.yieldFn = opts.yield
     self.yieldEvery = opts.yieldEvery or 1
     self.simCount = 0
+    self.bindForReturns = opts.bindForReturns and true or false
     self.services = world:Services()                        -- adds the service sites
     local sites = self.sites
     if opts.live then                                       -- the character's own site, moved by SetState
@@ -569,6 +570,20 @@ function Planner:Simulate(seq, limit, trace, chosen, wantState)
             local k = taskInn[seq[i]]
             for j = 1, ninn do
                 future[j][i] = future[j][i + 1] + (j == k and 1 or 0)
+            end
+        end
+        -- a bind pays off only for coming back: count the tasks near the inn from the first later task away from it on,
+        -- not those that follow right here (opts.bindForReturns, the game; the prototype counts all of them)
+        if self.bindForReturns then
+            for j = 1, ninn do
+                local row, away = future[j], n + 1
+                local back = {}
+                back[n + 1] = 0
+                for i = n, 1, -1 do
+                    if taskInn[seq[i]] ~= j then away = i end
+                    back[i] = row[away]
+                end
+                future[j] = back
             end
         end
     end

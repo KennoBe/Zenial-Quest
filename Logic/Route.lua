@@ -412,7 +412,8 @@ function Route:_world()
         entrance = section.entrance,
         openContinent = section.open, counts = input.counts,
         completed = self.state.completed or {}, active = active})
-    self.planner = NS.Planner.New(self.world, {live = true, yield = input.yield, yieldEvery = input.yieldEvery})
+    self.planner = NS.Planner.New(self.world, {live = true, yield = input.yield, yieldEvery = input.yieldEvery,
+        bindForReturns = true})
 end
 
 -- Remaining units per objective task and the tasks that are done, from the log.

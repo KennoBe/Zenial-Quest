@@ -196,7 +196,7 @@ end
 -- ------------------------------------------------------------------ dungeon routes
 -- A dungeon route holds every quest of one dungeon the character may take (race, class, not turned in), with the
 -- prerequisites wherever they start, so whole quest chains are in it. A quest belongs to a dungeon when its quest zone
--- is the dungeon or one of its places lies inside it (data places carry the dungeon id). The section key is
+-- is the dungeon, it starts or ends inside, or all places of one objective lie inside (data places carry the dungeon id). The section key is
 -- "dungeon:<id>"; the section shows the dungeon as its zone and builds the world over the zones of all its places.
 R.DUNGEON_PREFIX = "dungeon:"
 R.DUNGEON_ABOVE = 3          -- quests up to this many levels above the character are planned, higher ones wait (level)
@@ -229,7 +229,16 @@ local function questsOfDungeons(data)
         for _, group in ipairs({rec.s or {}, rec.e or {}}) do
             for _, ent in ipairs(group) do look(ent[3]) end
         end
-        for _, o in ipairs(rec.o or {}) do look(o.p) end
+        -- an objective counts only when all its places lie in dungeons: one spawn of many inside (a Well Stone of
+        -- "Rite of Vision" in Maraudon, wool for a city donation) does not make the quest a dungeon quest
+        for _, o in ipairs(rec.o or {}) do
+            local inside = #(o.p or {}) > 0
+            for _, p in ipairs(o.p or {}) do
+                local d = places[p] and places[p][PLACE_DUNGEON]
+                if not d or d == 0 then inside = false; break end
+            end
+            if inside then look(o.p) end
+        end
         for d in pairs(found) do
             if data.zones[d] then
                 index[d] = index[d] or {}

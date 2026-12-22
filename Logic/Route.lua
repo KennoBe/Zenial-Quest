@@ -796,7 +796,61 @@ function Route:_grindStep(steps)
 end
 
 -- Builds steps and offPath from the order and one simulation.
+-- A dungeon route goes into the dungeon once: first everything outside it that does not wait for the run (prerequisite
+-- quests done, dungeon quests accepted, objectives outside), then every step in the dungeon, then the rest (turn-ins).
+-- A quest with a step in the dungeon that waits for a step after the run needs a second run: it leaves this route with
+-- every quest that depends on it (self.nextRun, code "nextRun") and comes with the next route of the dungeon. Other
+-- sections keep their order.
+function Route:_oneRun(seq)
+    self.nextRun = nil
+    if not (self.section and self.section.kind == "dungeon") then return seq end
+    local tasks, sites = self.world.tasks, self.world.sites
+    local function inside(task)
+        if #task.sites == 0 then return false end
+        for _, sid in ipairs(task.sites) do
+            if (sites[sid].dungeon or 0) == 0 then return false end
+        end
+        return true
+    end
+    local drop = {}
+    while true do
+        local phase, again = {}, false                   -- 1 before the run, 2 in it, 3 after it
+        for _, tid in ipairs(seq) do
+            local task, top = tasks[tid], 1
+            for _, p in ipairs(task.preds) do
+                if phase[p] and phase[p] > top then top = phase[p] end
+            end
+            if inside(task) then
+                if top == 3 and not drop[task.quest.id] then
+                    for qid in pairs(self.planner:Dependents(task.quest.id)) do drop[qid] = true end
+                    again = true
+                end
+                phase[tid] = 2
+            else
+                phase[tid] = top >= 2 and 3 or 1
+            end
+        end
+        if again then
+            local kept = {}
+            for _, tid in ipairs(seq) do
+                if not drop[tasks[tid].quest.id] then kept[#kept + 1] = tid end
+            end
+            seq = kept
+        else
+            local out = {}
+            for p = 1, 3 do
+                for _, tid in ipairs(seq) do
+                    if phase[tid] == p then out[#out + 1] = tid end
+                end
+            end
+            if next(drop) then self.nextRun = drop end
+            return out
+        end
+    end
+end
+
 function Route:_describe()
+    self.seq = self:_oneRun(self.seq)
     local world, planner = self.world, self.planner
     local tasks, sites = world.tasks, world.sites
     local trace, chosen = {}, {}
@@ -845,6 +899,7 @@ function Route:_describe()
     for _, qid in ipairs(world.questIds) do
         if not inPath[qid] then
             if skipQ[qid] then off[#off + 1] = {quest = qid, code = "skipped"}
+            elseif self.nextRun and self.nextRun[qid] then off[#off + 1] = {quest = qid, code = "nextRun"}
             elseif log[qid] then
                 if log[qid].failed then off[#off + 1] = {quest = qid, code = "failed"} end
             elseif self.blocked[qid] then off[#off + 1] = {quest = qid, code = "needs", arg = self.blocked[qid]}

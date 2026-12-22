@@ -140,6 +140,7 @@ local REASONS = {
     failed = tr("fehlgeschlagen: abbrechen und neu annehmen", "failed: abandon and accept it again"),
     skipStep = tr("Schritt ausgelassen: %s", "step left out: %s"),
     skipGrind = tr("ausgelassen", "left out"),
+    nextRun = tr("beim nächsten Lauf", "on the next run"),
 }
 
 local T = {}

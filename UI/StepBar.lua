@@ -170,12 +170,12 @@ function UI.StepMenu(owner, step)
     end)
 end
 
--- Click on the region name: automatic or one of the zone blocks that fit the level now.
+-- Click on the region name: automatic, one of the zone blocks that fit the level now, or a dungeon route.
 function UI.ZoneMenu(owner)
     local menu = _G.MenuUtil
     if type(menu) ~= "table" or type(menu.CreateContextMenu) ~= "function" then return end
-    local choices = Q.SectionChoices()
-    if #choices == 0 then return end
+    local choices, dungeons = Q.SectionChoices(), Q.DungeonChoices()
+    if #choices == 0 and #dungeons == 0 then return end
     local pinned = Q.PinnedSection()
     pcall(menu.CreateContextMenu, owner, function(_, root)
         if root.CreateTitle then root:CreateTitle(L.chooseZone) end
@@ -199,6 +199,11 @@ function UI.ZoneMenu(owner)
                     add("   " .. string.format(L.zoneOnly, names[i]), key == pinned, function() Q.PinSection(key) end)
                 end
             end
+        end
+        if #dungeons > 0 and root.CreateTitle then root:CreateTitle(L.chooseDungeon) end
+        for _, d in ipairs(dungeons) do
+            add(string.format(L.dungeonChoice, Tx.ZoneName(d.dungeon) or "?", d.count), d.key == pinned,
+                function() Q.PinSection(d.key) end)
         end
     end)
 end
@@ -431,7 +436,7 @@ local function build()
     frame.zoneButton:SetScript("OnClick", function(self) UI.ZoneMenu(self) end)
     frame.zoneButton:SetScript("OnEnter", function(self)
         local tip = _G.GameTooltip
-        if not (tip and tip.SetOwner) or #Q.SectionChoices() == 0 then return end
+        if not (tip and tip.SetOwner) or (#Q.SectionChoices() == 0 and #Q.DungeonChoices() == 0) then return end
         tip:SetOwner(self, "ANCHOR_BOTTOMLEFT"); tip:SetText(L.chooseZone); tip:Show()
     end)
     frame.zoneButton:SetScript("OnLeave", function() if _G.GameTooltip then _G.GameTooltip:Hide() end end)

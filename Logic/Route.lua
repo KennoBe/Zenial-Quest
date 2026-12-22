@@ -148,6 +148,11 @@ function R.FindSection(input)
     -- "<start>:<goal><block>" for the whole block, "<start>:<goal><block>@<zone>" for one zone of it (a key of the
     -- former format, without the start, matches nothing and is dropped by the caller)
     local pinnedKey = type(input.pinned) == "string" and input.pinned or ""
+    local dungeon = tonumber(pinnedKey:match("^" .. R.DUNGEON_PREFIX .. "(%d+)$"))
+    if dungeon then                                 -- a dungeon route holds while one of its quests is open
+        local ds = R.DungeonSection(input, dungeon)
+        if ds and hasOpen(ds.steps, completed, input.closed) then return ds end
+    end
     local pinned, onlyZone = pinnedKey:match("^" .. prefix .. "(%d+)@?(%d*)$")
     pinned, onlyZone = tonumber(pinned), tonumber(onlyZone)
     local pb = pinned and chain[pinned]
@@ -186,6 +191,174 @@ function R.FindSection(input)
     local b = chain[best]
     return {key = prefix .. best, kind = "block", zones = b.zones, lo = b.lo, hi = b.hi, from = b.from, to = b.to,
         steps = b.steps, fastSteps = goal == "schnell" and b.steps or nil, open = b.open and true or false}
+end
+
+-- ------------------------------------------------------------------ dungeon routes
+-- A dungeon route holds every quest of one dungeon the character may take (race, class, not turned in), with the
+-- prerequisites wherever they start, so whole quest chains are in it. A quest belongs to a dungeon when its quest zone
+-- is the dungeon or one of its places lies inside it (data places carry the dungeon id). The section key is
+-- "dungeon:<id>"; the section shows the dungeon as its zone and builds the world over the zones of all its places.
+R.DUNGEON_PREFIX = "dungeon:"
+R.DUNGEON_ABOVE = 3          -- quests up to this many levels above the character are planned, higher ones wait (level)
+R.DUNGEON_BELOW = 8          -- the choice offers a dungeon while one of its quests is at most this far below the level
+local PLACE_ZONE, PLACE_DUNGEON = 1, 11
+
+local dungeonIndex = setmetatable({}, {__mode = "k"})        -- per data set: {[dungeon id] = {quest ids}}
+local function questsOfDungeons(data)
+    local index = dungeonIndex[data]
+    if index then return index end
+    index = {}
+    local places = data.places or {}
+    local dungeons = {}                                      -- ids that places name as their dungeon
+    for _, place in ipairs(places) do
+        local d = place[PLACE_DUNGEON]
+        if d and d ~= 0 then dungeons[d] = true end
+    end
+    local ids = {}
+    for qid in pairs(data.quests) do ids[#ids + 1] = qid end
+    table.sort(ids)
+    for _, qid in ipairs(ids) do
+        local rec, found = data.quests[qid], {}
+        if rec.z and dungeons[rec.z] then found[rec.z] = true end
+        local function look(list)
+            for _, p in ipairs(list or {}) do
+                local d = places[p] and places[p][PLACE_DUNGEON]
+                if d and d ~= 0 then found[d] = true end
+            end
+        end
+        for _, group in ipairs({rec.s or {}, rec.e or {}}) do
+            for _, ent in ipairs(group) do look(ent[3]) end
+        end
+        for _, o in ipairs(rec.o or {}) do look(o.p) end
+        for d in pairs(found) do
+            if data.zones[d] then
+                index[d] = index[d] or {}
+                table.insert(index[d], qid)
+            end
+        end
+    end
+    dungeonIndex[data] = index
+    return index
+end
+
+local function takes(rec, input)
+    return rec ~= nil and NS.World.Takes(rec, input.race or 0, input.class or 0)
+end
+
+-- Whether the data knows where the quest starts (a quest from an item without a place cannot be planned).
+local function startKnown(rec)
+    for _, ent in ipairs(rec.s or {}) do
+        if #(ent[3] or {}) > 0 then return true end
+    end
+    return false
+end
+
+-- Quests of the dungeon the character may still take: list of quest ids, ascending.
+local function openDungeonQuests(data, id, input, completed)
+    local out = {}
+    for _, qid in ipairs(questsOfDungeons(data)[id] or {}) do
+        local rec = data.quests[qid]
+        if not completed[qid] and takes(rec, input) and startKnown(rec) then out[#out + 1] = qid end
+    end
+    return out
+end
+
+-- The dungeon quests and every prerequisite (all of a group, each of "one of", main quests), not turned in: a set.
+local function withPrerequisites(data, list, input, completed)
+    local parentOf = {}
+    for qid, rec in pairs(data.quests) do
+        for _, c in ipairs(rec.ch or {}) do parentOf[c] = qid end
+    end
+    local set, todo = {}, {}
+    for _, qid in ipairs(list) do set[qid] = true; todo[#todo + 1] = qid end
+    while #todo > 0 do
+        local rec = data.quests[table.remove(todo)]
+        local needs = {}
+        for _, p in ipairs(rec.pg or {}) do needs[#needs + 1] = p end
+        for _, p in ipairs(rec.ps or {}) do needs[#needs + 1] = p end
+        if rec.pa and rec.pa ~= 0 then needs[#needs + 1] = rec.pa end
+        for _, p in ipairs(needs) do
+            if not set[p] and not completed[p] and takes(data.quests[p], input) then
+                set[p] = true; todo[#todo + 1] = p
+            end
+        end
+    end
+    for qid in pairs(set) do
+        local parent = parentOf[qid]
+        if parent and not completed[parent] and takes(data.quests[parent], input) then set[parent] = true end
+    end
+    return set
+end
+
+-- Dungeons the player may choose now: list of {key, dungeon, count, from, to, soon} (count = open quests of the dungeon,
+-- from/to = their quest levels, soon = the lowest level of those that fit now), by that level. A dungeon counts while one open quest can be taken soon
+-- (required level at most DUNGEON_ABOVE above) and is not far below the character.
+function R.DungeonChoices(input)
+    local data = NS.Data and NS.Data[input.faction]
+    if not data then return {} end
+    local st = input.state or {}
+    local level, completed, closed = st.level or 1, st.completed or {}, input.closed or {}
+    local list = {}
+    for id in pairs(questsOfDungeons(data)) do
+        local count, from, to, soon, soonFrom = 0, nil, nil, false, nil
+        for _, qid in ipairs(openDungeonQuests(data, id, input, completed)) do
+            if not closed[qid] then
+                local rec = data.quests[qid]
+                local l, rl = rec.l or 1, rec.rl or 1
+                count = count + 1
+                from, to = math.min(from or l, l), math.max(to or l, l)
+                if rl <= level + R.DUNGEON_ABOVE and l >= level - R.DUNGEON_BELOW then
+                    soon, soonFrom = true, math.min(soonFrom or l, l)
+                end
+            end
+        end
+        if soon then
+            list[#list + 1] = {key = R.DUNGEON_PREFIX .. id, dungeon = id, count = count, from = from, to = to,
+                soon = soonFrom}
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.soon ~= b.soon then return a.soon < b.soon end
+        return a.dungeon < b.dungeon
+    end)
+    return list
+end
+
+-- The section of a dungeon route, or nil when the dungeon has no open quest for the character.
+function R.DungeonSection(input, id)
+    local data = NS.Data and NS.Data[input.faction]
+    if not (data and data.zones[id]) then return nil end
+    local st = input.state or {}
+    local level, completed = st.level or 1, st.completed or {}
+    local list = openDungeonQuests(data, id, input, completed)
+    if #list == 0 then return nil end
+    local only = withPrerequisites(data, list, input, completed)
+    local zones, seen = {}, {}
+    local function add(list2)
+        for _, p in ipairs(list2 or {}) do
+            local z = data.places[p] and data.places[p][PLACE_ZONE]
+            if z and not seen[z] then seen[z] = true; zones[#zones + 1] = z end
+        end
+    end
+    for qid in pairs(only) do
+        local rec = data.quests[qid]
+        for _, group in ipairs({rec.s or {}, rec.e or {}}) do
+            for _, ent in ipairs(group) do add(ent[3]) end
+        end
+        for _, o in ipairs(rec.o or {}) do add(o.p) end
+    end
+    table.sort(zones)
+    local steps = {}
+    for _, qid in ipairs(list) do steps[#steps + 1] = qid .. "A" end
+    local entrance, at = {}, {}                              -- the places of the dungeon, one per spot
+    for pidx, place in ipairs(data.places) do
+        if place[PLACE_DUNGEON] == id then
+            local spot = place[PLACE_ZONE] .. ":" .. place[2] .. ":" .. place[3]
+            if not at[spot] then at[spot] = true; entrance[#entrance + 1] = pidx end
+        end
+    end
+    return {key = R.DUNGEON_PREFIX .. id, kind = "dungeon", dungeon = id, zones = {id}, worldZones = zones,
+        only = only, entrance = entrance, lo = 0, hi = level + R.DUNGEON_ABOVE, steps = steps, open = true, all = true}
 end
 
 -- Zone blocks the player may choose now (the same goal, levels within reach, quests open), in chain order:
@@ -227,13 +400,16 @@ function Route:_world()
     local section = input.section or R.FindSection({faction = input.faction, race = input.race, goal = input.goal,
         state = self.state}) or {key = "none", kind = "none", zones = {}, steps = {}}
     self.section = section
-    local zones = section.zones or {}
+    local zones = section.worldZones or section.zones or {}
     local active = {}
     for qid in pairs(self.state.log or {}) do active[qid] = true end
     local class = input.class
     if input.classQuests == false then class = 0 end
+    local dungeonRoute = section.kind == "dungeon"
     self.world = NS.World.New(data, {race = input.race, class = class, zones = zones,
-        maxQuestLevel = section.hi or R.MAX_QUEST_LEVEL, minQuestLevel = section.lo or 0, dungeons = input.dungeons, elite = input.elite,
+        maxQuestLevel = section.hi or R.MAX_QUEST_LEVEL, minQuestLevel = section.lo or 0,
+        dungeons = dungeonRoute or input.dungeons, elite = dungeonRoute or input.elite, only = section.only,
+        entrance = section.entrance,
         openContinent = section.open, counts = input.counts,
         completed = self.state.completed or {}, active = active})
     self.planner = NS.Planner.New(self.world, {live = true, yield = input.yield, yieldEvery = input.yieldEvery})
@@ -272,7 +448,11 @@ function Route:_setState()
     local st, world = self.state, self.world
     local x, y
     local zone = st.mapID and world:MapZone(st.mapID)
-    if zone and st.x and st.y then x, y = world:WorldPos(zone, st.x * 100, st.y * 100) end
+    local continent
+    if zone and st.x and st.y then
+        x, y = world:WorldPos(zone, st.x * 100, st.y * 100)
+        continent = world.data.zones[zone] and world.data.zones[zone].c
+    end
     local accepted = {}
     for qid in pairs(st.log or {}) do
         if world.quests[qid] then accepted[qid] = true end
@@ -280,7 +460,7 @@ function Route:_setState()
     local remaining, done = self:_progress()
     self.done = done
     self.blocked = self:_blocked()
-    self.planner:SetState({x = x, y = y, level = st.level or 1, xp = st.xp or 0, accepted = accepted,
+    self.planner:SetState({x = x, y = y, continent = continent, level = st.level or 1, xp = st.xp or 0, accepted = accepted,
         remaining = remaining, nodes = st.nodes, bind = st.bind, hearthIn = st.hearthIn})
 end
 
@@ -350,6 +530,7 @@ end
 -- Whether a quest that is not in the log belongs in the path by itself.
 function Route:_wanted(quest, fromStart)
     local qid = quest.id
+    if self.section and self.section.all then return true end       -- a dungeon route: every quest of its world
     if self.input.goal ~= "komplett" and fromStart[qid] == nil and self.slow[qid] then return false end
     return self.input.goal == "komplett" or fromStart[qid] == true or quest.class_quest or quest.type ~= 0
 end
@@ -434,6 +615,7 @@ end
 
 -- Steps of the planned order of the section (start path or zone block) for the goal.
 function Route:_startSteps()
+    if self.section and self.section.kind == "dungeon" then return {} end     -- no planned order: built from the quests
     return self.section and self.section.steps or {}
 end
 

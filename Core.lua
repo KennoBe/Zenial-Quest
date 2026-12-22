@@ -123,9 +123,14 @@ Q.Want = want
 local turnedIn = {}           -- turned in this session, before GetAllCompletedQuestIDs knows it
 
 -- One section planned; nil when no section fits.
+-- The class for the choice of quests (0 without class quests).
+local function questClass(p)
+    return Q.db.settings.classQuests == false and 0 or p.class
+end
+
 local function planSection(state, p, data, closed)
     local s = Q.db.settings
-    local section = NS.Route.FindSection({faction = p.faction, race = p.race, goal = s.goal, state = state,
+    local section = NS.Route.FindSection({faction = p.faction, race = p.race, class = questClass(p), goal = s.goal, state = state,
         current = Q.char.section, pinned = Q.char.pinnedSection, closed = closed})
     if section and Q.char.pinnedSection and section.key ~= Q.char.pinnedSection then
         Q.char.pinnedSection = nil                  -- the chosen block is done or no longer fits the level
@@ -195,8 +200,8 @@ local function updateJob()
     if not Q.route then return planJob() end
     local state, p = readState(turnedIn)
     -- another start path or zone block fits now (level up, the block is done, another zone): plan anew
-    local section = NS.Route.FindSection({faction = p.faction, race = p.race, goal = Q.db.settings.goal, state = state,
-        current = Q.route.section and Q.route.section.key, pinned = Q.char.pinnedSection, closed = closedQuests()})
+    local section = NS.Route.FindSection({faction = p.faction, race = p.race, class = questClass(p),
+        goal = Q.db.settings.goal, state = state, current = Q.route.section and Q.route.section.key, pinned = Q.char.pinnedSection, closed = closedQuests()})
     -- after an empty plan "no section" is no news: only another section or a step (a quest in the log) is
     if not (Q.emptyPlan and not section)
         and (not section or not Q.route.section or section.key ~= Q.route.section.key) then return planJob() end
@@ -293,6 +298,13 @@ function Q.SectionChoices()
     if not p.faction then return {} end
     return NS.Route.SectionChoices({faction = p.faction, race = p.race, goal = Q.db.settings.goal, state = state,
         current = Q.char.section, pinned = Q.char.pinnedSection, closed = closedQuests()})
+end
+-- Dungeons with quests for the character, to choose a dungeon route in the step window.
+function Q.DungeonChoices()
+    local state, p = readState(turnedIn)
+    if not p.faction then return {} end
+    return NS.Route.DungeonChoices({faction = p.faction, race = p.race, class = questClass(p), state = state,
+        closed = closedQuests()})
 end
 function Q.PinnedSection() return Q.char and Q.char.pinnedSection end
 function Q.PinSection(key)

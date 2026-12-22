@@ -15,6 +15,9 @@ local _, NS = ...
 --   completed  quests the character has turned in: never part of the world, but they count as done prerequisites
 --              (and strike the quests that exclude them);
 --   active     quests in the log: the game has offered them, so prerequisite and exclusion checks never strike them.
+-- entrance (optional, place indexes): a dungeon quest's objective without a place lies in the dungeon there.
+-- only (optional, a set of quest ids): the world holds these quests and no others, wherever they lie (a dungeon route
+-- passes the quests of the dungeon with their prerequisites and the zones of all their places).
 -- openContinent (optional, default off): a quest still has to START inside the zones, but its objectives and its turn-in
 -- may lie in any other zone of the same continent (the capitals included); without it they strike the quest
 -- ("outside"). The flight points and inns of the zones the quests touch join the services, so the planner can fly there.
@@ -151,6 +154,8 @@ function W.New(data, opts)
     self.zones = setOf(opts.zones or {14, 1637, 17})
     self.open = opts.openContinent and true or false
     self.sortOnly = opts.sortOnly and setOf(opts.sortOnly) or nil
+    self.only = opts.only
+    self.entrance = opts.entrance        -- places of the dungeon of a dungeon route: where its objectives without a place are
     self.maxQuestLevel = opts.maxQuestLevel or 20
     self.minQuestLevel = opts.minQuestLevel or 0      -- lower quests are left out silently, unless one is a prerequisite
     self.withDungeons, self.withElite = opts.dungeons and true or false, opts.elite and true or false
@@ -467,6 +472,19 @@ function World:_singleSites(entries, wide)
 end
 
 -- ------------------------------------------------------------------ quests
+-- Whether the character may take the quest at all: race, class and kind (no raid, PvP, repeatable, seasonal ones).
+function W.Takes(rec, raceBit, classBit)
+    local r, cl = rec.r or 0, rec.cl or 0
+    if truthy(r) and not sharesBit(r, raceBit) then return false end
+    if truthy(cl) and not sharesBit(cl, classBit) then return false end
+    for _, kind in ipairs(rec.k or {}) do
+        if W.IGNORED_KINDS[kind] then return false end
+    end
+    local z = rec.z
+    if z == W.SEASONAL_SORT or (setOf(rec.k).event and (z or 0) < 0) then return false end
+    return true
+end
+
 -- true = candidate, false = silently ignored.
 function World:_candidate(rec, qid)
     if qid and self.completed[qid] then return false end
@@ -480,6 +498,7 @@ function World:_candidate(rec, qid)
     local z = rec.z
     if z == W.SEASONAL_SORT or (kinds.event and (z or 0) < 0) then return false end
     if self.sortOnly ~= nil and not self.sortOnly[z or false] then return false end
+    if self.only then return qid ~= nil and self.only[qid] == true end
     if z and self.zones[z] then return true end
     -- a quest in the log may lie anywhere within reach (openContinent: the continent), the others must touch the zones
     local fits = qid and self.active[qid] and self._within or self._inside
@@ -828,6 +847,7 @@ function World:_objective(quest, o)
         return nil, string.format("Ziel ohne Fundort in den Daten (%s)", tostring(typ)), "objective"
     end
     local places = o.p or {}
+    if #places == 0 and self.entrance and quest.type == 81 then places = self.entrance end   -- in the dungeon
     if #places == 0 then
         return nil, string.format("Ziel ohne Fundort in den Daten (%s)", tostring(text)), "objective"
     end

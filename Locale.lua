@@ -78,6 +78,8 @@ NS.Labels = {
     zoneAuto = tr("Automatisch", "Automatic"),
     zoneChoice = tr("%s (%d–%d)", "%s (%d–%d)"),
     zoneOnly = tr("nur %s", "only %s"),
+    chooseDungeon = tr("Dungeons", "Dungeons"),
+    dungeonChoice = tr("%s (%d Quests)", "%s (%d quests)"),
     skipStep = tr("Schritt auslassen", "Leave out step"),
     skipQuest = tr("Quest auslassen", "Leave out quest"),
     -- step window card

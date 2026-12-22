@@ -16,7 +16,7 @@ local _, NS = ...
 -- Task and site numbers are those of the World (1-based, see World.lua).
 --
 -- Live state (the game): opts.live = true adds one site for the character. planner:SetState{x, y, level, xp,
--- accepted = {[quest id] = true}, remaining = {[task id] = units left}, nodes = {[flight node id] = true},
+-- continent = the continent of x, y (optional), accepted = {[quest id] = true}, remaining = {[task id] = units left}, nodes = {[flight node id] = true},
 -- bind = inn npc id or nil, hearthIn = seconds until the hearthstone is ready} then makes every simulation start
 -- there instead of at world.startSite with level startLevel and an empty log. Without SetState nothing changes.
 --
@@ -47,6 +47,8 @@ P.DUNGEON_KILLS = 70
 P.LOG_LIMIT = 20
 P.HUB_RADIUS = 300.0         -- a task this close to an inn counts for the hearthstone choice
 P.SERVICE_RADIUS = 130.0     -- passing this close to a flight master learns the point
+P.CONTINENT_SECS = 900.0     -- from one continent to the other (zeppelin or ship with the wait); a dungeon route may
+                             -- have quest givers on both, the world coordinates of two continents do not compare
 
 local RUN_SPEED, DETOUR, TALK_SECS, INTERACT_SECS = P.RUN_SPEED, P.DETOUR, P.TALK_SECS, P.INTERACT_SECS
 local FLIGHT_OVERHEAD, HEARTH_CAST, HEARTH_COOLDOWN = P.FLIGHT_OVERHEAD, P.HEARTH_CAST, P.HEARTH_COOLDOWN
@@ -166,8 +168,13 @@ function P.New(world, opts)
         self.playerSite = #sites
     end
     local nSites = #sites
-    self.sx, self.sy = {}, {}
-    for i = 1, nSites do self.sx[i], self.sy[i] = sites[i].x, sites[i].y end
+    self.sx, self.sy, self.sc = {}, {}, {}
+    local zones = world.data and world.data.zones or {}
+    for i = 1, nSites do
+        self.sx[i], self.sy[i] = sites[i].x, sites[i].y
+        local zone = zones[sites[i].zone]
+        self.sc[i] = zone and zone.c
+    end
     self.flights, self.inns = {}, {}
     for _, s in ipairs(self.services) do
         if s.kind == "flight" then self.flights[#self.flights + 1] = s end
@@ -205,7 +212,8 @@ function P.New(world, opts)
         self.siteFlight[i] = list
         self.siteInn[i] = 0
         for k, inn in ipairs(self.inns) do
-            if hypot(self.sx[i] - self.sx[inn.site], self.sy[i] - self.sy[inn.site]) <= HUB_RADIUS then
+            if self.sc[i] == self.sc[inn.site]
+                and hypot(self.sx[i] - self.sx[inn.site], self.sy[i] - self.sy[inn.site]) <= HUB_RADIUS then
                 self.siteInn[i] = k
             end
         end
@@ -262,6 +270,8 @@ end
 -- ------------------------------------------------------------------ geometry
 function Planner:_run(a, b)
     local dx, dy = self.sx[a] - self.sx[b], self.sy[a] - self.sy[b]
+    local ca, cb = self.sc[a], self.sc[b]
+    if ca ~= nil and cb ~= nil and ca ~= cb then return P.CONTINENT_SECS end
     return sqrt(dx * dx + dy * dy) * DETOUR / RUN_SPEED
 end
 
@@ -494,6 +504,7 @@ function Planner:SetState(st)
     local ps = self.playerSite
     local site = self.sites[ps]
     if st.x and st.y then
+        if st.continent ~= nil then self.sc[ps] = st.continent end
         site.x, site.y = st.x, st.y
         self.sx[ps], self.sy[ps] = st.x, st.y
         local row = {}

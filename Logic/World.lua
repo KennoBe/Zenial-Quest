@@ -56,6 +56,7 @@ W.DUNGEON_SOURCE_COUNT = 5    -- spawn weight per source at a dungeon site (the 
 W.SEASONAL_SORT = -22         -- quest sort "seasonal": never part of a path
 W.MAX_CREATURE_LEVEL = 63     -- the data set holds 9999 for "??": above this a creature or place level is unknown
 W.LEVEL_SPAN_MAX = 8          -- a creature level span wider than this is replaced by its lower level
+W.LOG_LEVEL_ABOVE = 2         -- a quest in the log may lie this many levels above maxQuestLevel (higher ones come later)
 -- Kinds that never become part of a path.
 W.IGNORED_KINDS = {pvp = true, raid = true, ["repeat"] = true, skill = true, rep = true, spell = true}
 
@@ -480,16 +481,18 @@ function World:_candidate(rec, qid)
     if z == W.SEASONAL_SORT or (kinds.event and (z or 0) < 0) then return false end
     if self.sortOnly ~= nil and not self.sortOnly[z or false] then return false end
     if z and self.zones[z] then return true end
+    -- a quest in the log may lie anywhere within reach (openContinent: the continent), the others must touch the zones
+    local fits = qid and self.active[qid] and self._within or self._inside
     for _, group in ipairs({rec.s or {}, rec.e or {}}) do
         for _, ent in ipairs(group) do
             for _, p in ipairs(ent[3]) do
-                if self:_inside(p) then return true end
+                if fits(self, p) then return true end
             end
         end
     end
     for _, o in ipairs(rec.o or {}) do
         for _, p in ipairs(o.p or {}) do
-            if self:_inside(p) then return true end
+            if fits(self, p) then return true end
         end
     end
     return false
@@ -657,7 +660,8 @@ function World:_makeQuest(qid, rec, children)
 
     -- accept
     local acc = newTask("A", quest)
-    acc.sites = self:_singleSites(rec.s)
+    -- a quest in the log is accepted already: its quest giver may stand outside the zones (like a turn-in)
+    acc.sites = self:_singleSites(rec.s, self.active[qid])
     if #acc.sites == 0 then
         for _, ent in ipairs(rec.s or {}) do
             if ent[1] == "i" then
@@ -680,7 +684,7 @@ function World:_makeQuest(qid, rec, children)
     local band = quest.level
     if not self.active[qid] and W.CREATURE_BAND then band = math.max(band, math.min(self:_creatureLevel(rec), W.BAND_TOP)) end
     if band < self.minQuestLevel and not self.neededLow[qid] and not self.active[qid] then return nil, "" end
-    if band > self.maxQuestLevel then
+    if band > self.maxQuestLevel + (self.active[qid] and W.LOG_LEVEL_ABOVE or 0) then
         return nil, string.format("später (Queststufe %d)", band), "level", band
     end
     if kinds.dungeon and not self.withDungeons then return nil, "Dungeonquest (Schalter aus)", "dungeon" end

@@ -26,7 +26,7 @@ local COUNT_W, BAR_W = 34, 48            -- objective counter and bar at the rig
 local MAIN_COUNT_W, MAIN_H, SEG_GAP, MAX_SEGMENTS = 64, 8, 4, 10   -- main progress: counter, height, segments
 local ITEM_ICON, TIME_W = 20, 48         -- use item symbol and time at the right of a next step
 local MAX_OBJECTIVES, MAX_EVENTS = 6, 2
-local TOP_BTNS = 100                     -- the four buttons at the right of the zone line
+local TOP_BTNS = 124                     -- the five buttons at the right of the zone line
 local MAX_PARTNERS, MENU_PARTNERS, GROUP_W = 5, 3, 110   -- names in the tooltip, in the menu; width of the mark
 local GRIP = "Interface\\AddOns\\ZenialQuest\\Media\\ResizeGrip.tga"
 local FADE = 0.15                    -- the only motion: the new current step fades in
@@ -419,14 +419,10 @@ local function build()
         if self.sizing and not self.laying then UI.RefreshStepBar() end
     end)
 
-    -- head: zone, level and experience; a click folds the list away
+    -- head: zone, level and experience; the fold button in the head folds the list away (the head itself only drags)
     frame.header = CreateFrame("Button", nil, frame)
     frame.header:SetHeight(HEAD_H)
     frame.header:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, 0); frame.header:SetPoint("TOPRIGHT", frame, "TOPRIGHT", 0, 0)
-    frame.header:SetScript("OnClick", function()
-        cfg().collapsed = not cfg().collapsed or nil
-        UI.RefreshStepBar()
-    end)
     draggable(frame.header, frame)
     -- the region name itself opens the choice of zone blocks
     frame.zoneButton = CreateFrame("Button", nil, frame.header)
@@ -505,13 +501,15 @@ local function build()
     end, L.skipStep)
     frame.path = K.IconButton(frame, "quests", 22, function() UI.TogglePath() end, L.openPath)
     frame.close = K.IconButton(frame, "close", 22, function() UI.CloseStepBar() end, L.hideStepBar)
+    frame.fold = K.IconButton(frame, "chevronDown", 22, function() UI.ToggleFold() end, L.foldSteps)
     frame.close:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -6, -4)
-    frame.path:SetPoint("RIGHT", frame.close, "LEFT", -2, 0)
+    frame.fold:SetPoint("RIGHT", frame.close, "LEFT", -2, 0)
+    frame.path:SetPoint("RIGHT", frame.fold, "LEFT", -2, 0)
     frame.skip:SetPoint("RIGHT", frame.path, "LEFT", -2, 0)
     frame.waypoint:SetPoint("RIGHT", frame.skip, "LEFT", -2, 0)
     -- the head buttons lie above the head (same parent level otherwise: the head could take their clicks)
     local headLevel = frame.header.GetFrameLevel and frame.header:GetFrameLevel() or 1
-    for _, b in ipairs({frame.waypoint, frame.skip, frame.path, frame.close}) do
+    for _, b in ipairs({frame.waypoint, frame.skip, frame.path, frame.fold, frame.close}) do
         if b.SetFrameLevel then b:SetFrameLevel(headLevel + 3) end
     end
 
@@ -919,6 +917,12 @@ function UI.SetStepBarShown(shown)
 end
 
 -- The X of the window: in an instance it only ends the wish to see it there, the setting stays.
+-- Folds the next steps away or shows them again (saved per account).
+function UI.ToggleFold()
+    cfg().collapsed = not cfg().collapsed or nil
+    UI.RefreshStepBar()
+end
+
 function UI.CloseStepBar()
     if not Q.db then return end
     if not outOfPlace() then return UI.SetStepBarShown(false) end
@@ -982,6 +986,9 @@ function UI.RefreshStepBar()
     local steps = Q.Steps()
     local total = #steps
     local collapsed = cfg().collapsed == true
+    -- the fold button: open list = arrow down, folded = arrow right (as the sections of the path window)
+    Th.SetIcon(frame.fold.icon, collapsed and "chevronRight" or "chevronDown", "textSoft")
+    frame.fold.zenialTooltip = collapsed and L.unfoldSteps or L.foldSteps
     local top = HEAD_H + blockHeight
     local maxHeight = frame.sizing and frame:GetHeight() or cfg().h
     local fit = DEFAULT_ROWS

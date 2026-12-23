@@ -20,6 +20,12 @@ local _, NS = ...
 -- bind = inn npc id or nil, hearthIn = seconds until the hearthstone is ready} then makes every simulation start
 -- there instead of at world.startSite with level startLevel and an empty log. Without SetState nothing changes.
 --
+-- The game (Route.lua) also sets opts.game: the ways are then those the character really has. From where he stands every
+-- known flight point of the continent, the bound inn and the ships and zeppelins count (not only those of this world,
+-- Planner:_fromHere), a way to the other continent costs what Planner.Crossing says, and kills for a missing level are
+-- done at a real place (opts.grindSites, World:GrindSites) with the way there and on from it. SetState also takes
+-- logUsed and logMax (places of the quest log). Without opts.game everything is as in the prototype (offline tools).
+--
 -- Time slices: the addon may compute only a few milliseconds per frame. opts.yield (optional) is called after every
 -- opts.yieldEvery-th simulation (default 1) and inside the neighbour search of New; the addon calls coroutine.yield()
 -- in it and resumes the coroutine next frame. A slice is therefore at most one simulation (plus the work between two
@@ -159,6 +165,9 @@ function P.New(world, opts)
     self.yieldEvery = opts.yieldEvery or 1
     self.simCount = 0
     self.bindForReturns = opts.bindForReturns and true or false
+    self.game = opts.game and opts.live and true or false
+    self.grindSites = opts.grindSites or {}
+    self.nets, self.fromHere, self.crossings = {}, {}, {}   -- see SetState
     self.services = world:Services()                        -- adds the service sites
     local sites = self.sites
     if opts.live then                                       -- the character's own site, moved by SetState
@@ -335,6 +344,103 @@ function Planner:Travel(a, b, mask)
         end
     end
     return best, how
+end
+
+-- ------------------------------------------------------------------ ways in the game (opts.game)
+-- A way that is not one of Travel's: {way = true, flight = {from, to} (flight masters) or nil, hearth = inn or nil,
+-- saved = seconds the hearthstone saves, cross = what Planner.Crossing returned or nil}.
+-- Seconds and way from a to b with everything the character has.
+function Planner:_way(a, b, mask)
+    if a == self.playerSite then return self:_fromHere(b) end
+    local ca, cb = self.sc[a], self.sc[b]
+    if ca ~= nil and cb ~= nil and ca ~= cb then
+        local key = a * 100000 + b
+        local way = self.crossings[key]
+        if not way then
+            way = self:_open(self.sx[a], self.sy[a], ca, b)
+            self.crossings[key] = way
+        end
+        return way.secs, way
+    end
+    return self:Travel(a, b, mask)
+end
+
+-- The way from a point to a site by foot, by every known flight point, and with a ship or zeppelin to the other continent.
+function Planner:_open(x, y, continent, b)
+    local data, bx, by, cb = self.w.data, self.sx[b], self.sy[b], self.sc[b]
+    if continent ~= nil and cb ~= nil and continent ~= cb then
+        local cross = P.Crossing(data, {x = x, y = y, nodes = self.nodes, nets = self.nets}, continent, cb, bx, by)
+        return {way = true, secs = cross.secs + (cross.onward or 0.0), cross = cross, flight = cross.flight}
+    end
+    local secs, from, to = P.TravelSecs(P.FlightNet(data, self.nodes, continent, self.nets), x, y, bx, by)
+    return {way = true, secs = secs, flight = from and {P.FlightRecord(data, from.node), P.FlightRecord(data, to.node)} or nil}
+end
+
+-- From where the character stands: also with the ready hearthstone, wherever the inn is.
+function Planner:_fromHere(b)
+    local way = self.fromHere[b]
+    if not way then
+        local ps, st = self.playerSite, self.state
+        way = self:_open(self.sx[ps], self.sy[ps], self.sc[ps], b)
+        local inn = st.bindNpc and st.hsReady <= 0 and P.InnRecord(self.w.data, st.bindNpc)
+        if inn then
+            local alt = self:_open(inn.x, inn.y, inn.continent, b)
+            if HEARTH_CAST + alt.secs < way.secs - HEARTH_MIN_SAVING then
+                alt.secs = HEARTH_CAST + alt.secs
+                alt.hearth, alt.saved = inn, way.secs - alt.secs
+                way = alt
+            end
+        end
+        self.fromHere[b] = way
+    end
+    return way.secs, way
+end
+
+-- Seconds and kills at a creature site from (level, xp) to `need`: the experience of its creatures, with the wait for new
+-- ones where there are few.
+function Planner:_killSecs(site, level, xp, need)
+    local secs, kills, gained = 0.0, 0.0, 0.0
+    while level < need do
+        local left = (self.xpNeed[level] or 1e9) - xp
+        local each = mobXp(site.level, level)
+        if each <= 0 then return nil end
+        local per, count = fightSecs(site.level, level) + 8.0, left / each
+        secs = secs + count * per
+        local over = min(count, max(0.0, kills + count - site.n))
+        secs = secs + over * max(0.0, RESPAWN_SECS / max(1, site.n) - per)
+        kills, gained = kills + count, gained + left
+        level, xp = level + 1, 0.0
+    end
+    return secs, kills, gained
+end
+
+-- The best place for the kills between a and b: the way there, the kills and the way on together. The level rule is that
+-- of _grindPlace. Returns {site, tr, how, secs, kills, xp} or nil (no place fits: a gap).
+local SPOTS = 6                                             -- nearest by straight line whose real ways are compared
+function Planner:_grindSpot(a, b, mask, level, xp, need)
+    local sites, list = self.sites, {}
+    for _, s in ipairs(self.grindSites) do
+        local site = sites[s]
+        if site.level >= need - 2 and site.level <= level + 1 then
+            local secs, kills, gained = self:_killSecs(site, level, xp, need)
+            if secs then
+                local guess = secs + self:_run(a, s) + self:_run(s, b)
+                if #list < SPOTS or guess < list[#list].guess then
+                    local at = #list + 1
+                    while at > 1 and guess < list[at - 1].guess do at = at - 1 end
+                    table.insert(list, at, {site = s, guess = guess, secs = secs, kills = kills, xp = gained})
+                    list[SPOTS + 1] = nil
+                end
+            end
+        end
+    end
+    local best, bestCost
+    for _, spot in ipairs(list) do
+        spot.tr, spot.how = self:_way(a, spot.site, mask)
+        local cost = spot.tr + spot.secs + (self:_way(spot.site, b, mask))
+        if not bestCost or cost < bestCost then best, bestCost = spot, cost end
+    end
+    return best
 end
 
 -- For every task the k tasks nearest in space (other quests' tasks included).
@@ -527,9 +633,17 @@ function Planner:SetState(st)
     end
     local open = 0
     for _ in pairs(st.accepted or {}) do open = open + 1 end
+    open = st.logUsed or open                                -- also the quests in the log that this world does not have
+    self.logLimit = st.logMax or LOG_LIMIT
+    self.fromHere = {}                                       -- ways from the character: {[site] = way}
+    local known, count = st.nodes or {}, 0
+    for _ in pairs(known) do count = count + 1 end
+    if count ~= self.nodeCount then self.nets, self.crossings, self.nodeCount = {}, {}, count end
+    self.nodes = known
     self.startPos = ps
     self.state = {level = st.level or self.startLevel, xp = st.xp or 0.0, accepted = st.accepted or {},
-        remaining = st.remaining or {}, mask = mask, bind = bind, hsReady = st.hearthIn or 0.0, open = open}
+        remaining = st.remaining or {}, mask = mask, bind = bind, hsReady = st.hearthIn or 0.0, open = open,
+        bindNpc = st.bind}
 end
 
 -- wantState (optional): true makes Simulate return the end state as a fifth value, in the format of SetState (see the
@@ -589,6 +703,41 @@ function Planner:Simulate(seq, limit, trace, chosen, wantState)
     end
     local result
     local hist = trace and {} or nil                        -- creature steps so far (display of the grind place)
+    local game, logLimit = self.game, self.logLimit or LOG_LIMIT
+
+    -- Goes to a site: the way (seconds, how) as chosen, or by the hearthstone when that is much faster.
+    local function go(to, tr, how)
+        local hearthed = type(how) == "table" and how.hearth or nil
+        if hearthed then                                    -- from where the character stands: decided in _fromHere
+            if trace then trace[#trace + 1] = {e = "hearth", t = t, to = hearthed, saved = how.saved} end
+            hsReady = t + HEARTH_COOLDOWN
+        elseif bind > 0 and t >= hsReady and not (game and pos == self.playerSite) then
+            local inn, onward, alt = self.inns[bind].site, nil, nil
+            if game then alt, onward = self:_way(inn, to, mask) else alt = self:_run(inn, to) end
+            alt = HEARTH_CAST + alt
+            if alt < tr - HEARTH_MIN_SAVING then
+                if trace then trace[#trace + 1] = {e = "hearth", t = t, to = self.inns[bind], saved = tr - alt} end
+                tr, how = alt, onward
+                hsReady = t + HEARTH_COOLDOWN
+                pos = inn
+            end
+        end
+        if trace and tr > 1.0 then
+            local flight
+            if how then flight = how.way and how.flight or (not how.way and {self.flights[how[1]], self.flights[how[2]]}) or nil end
+            trace[#trace + 1] = {e = "travel", t = t, secs = tr, from = pos, to = to, flight = flight,
+                cross = how and how.cross or nil}
+        end
+        t = t + tr
+        tTravel = tTravel + tr
+        pos = to
+        for _, k in ipairs(self.siteFlight[to]) do
+            if floor(mask / self.pow2[k]) % 2 == 0 then
+                mask = mask + self.pow2[k]
+                if trace then trace[#trace + 1] = {e = "flightpoint", t = t, who = self.flights[k]} end
+            end
+        end
+    end
 
     for i = 1, n do
         local task = tasks[seq[i]]
@@ -613,7 +762,8 @@ function Planner:Simulate(seq, limit, trace, chosen, wantState)
                 if i + 1 <= n then nxt = tasks[seq[i + 1]].sites end
                 local bc, bs, btr, bhow
                 for _, s in ipairs(task.sites) do
-                    local tr, how = self:Travel(pos, s, mask)
+                    local tr, how
+                    if game then tr, how = self:_way(pos, s, mask) else tr, how = self:Travel(pos, s, mask) end
                     local c = tr
                     if rem > 0 then c = c + (self:Onsite(task, sites[s], level, rem)) end
                     if nxt and #nxt > 0 then
@@ -627,32 +777,25 @@ function Planner:Simulate(seq, limit, trace, chosen, wantState)
                     if bc == nil or c < bc then bc, bs, btr, bhow = c, s, tr, how end
                 end
                 siteIdx = bs
-                local tr, how = btr, bhow
                 site = sites[siteIdx]
-                -- hearthstone
-                if bind > 0 and t >= hsReady then
-                    local alt = HEARTH_CAST + self:_run(self.inns[bind].site, siteIdx)
-                    if alt < tr - HEARTH_MIN_SAVING then
-                        if trace then trace[#trace + 1] = {e = "hearth", t = t, to = self.inns[bind], saved = tr - alt} end
-                        tr, how = alt, nil
-                        hsReady = t + HEARTH_COOLDOWN
-                        pos = self.inns[bind].site
+                if game then                                -- a missing level: the kills on the way, at the best place
+                    local need = self:NeedLevel(task, site)
+                    local spot = level < need and self:_grindSpot(pos, siteIdx, mask, level, xp, need)
+                    if spot then
+                        go(spot.site, spot.tr, spot.how)
+                        if trace then
+                            trace[#trace + 1] = {e = "grind", t = t, secs = spot.secs, to = need, task = task, at = task.id,
+                                site = spot.site, mob = self:_mobOf(sites[spot.site]), kills = ceil(spot.kills),
+                                gap = false, fromLevel = level, way = spot.tr}
+                        end
+                        t = t + spot.secs
+                        grind = grind + spot.secs
+                        totalXp = totalXp + spot.xp
+                        level, xp = need, 0.0
+                        btr, bhow = self:_way(pos, siteIdx, mask)
                     end
                 end
-                if trace and tr > 1.0 then
-                    trace[#trace + 1] = {e = "travel", t = t, secs = tr, from = pos, to = siteIdx,
-                        flight = how and {self.flights[how[1]], self.flights[how[2]]} or nil}
-                end
-                t = t + tr
-                tTravel = tTravel + tr
-                pos = siteIdx
-                local fl = self.siteFlight[siteIdx]
-                for _, k in ipairs(fl) do
-                    if floor(mask / self.pow2[k]) % 2 == 0 then
-                        mask = mask + self.pow2[k]
-                        if trace then trace[#trace + 1] = {e = "flightpoint", t = t, who = self.flights[k]} end
-                    end
-                end
+                go(siteIdx, btr, bhow)
                 local k = self.siteInn[siteIdx]
                 if k > 0 and k ~= bind and kind ~= "O" then
                     local here = future[k][i]
@@ -668,7 +811,19 @@ function Planner:Simulate(seq, limit, trace, chosen, wantState)
 
             -- level gate (soft): grind up to what the step needs
             local need = self:NeedLevel(task, site)
-            if level < need then
+            local spot = game and siteIdx == 0 and level < need and self:_grindSpot(pos, pos, mask, level, xp, need)
+            if spot then                                    -- a step without a place of its own
+                go(spot.site, spot.tr, spot.how)
+                if trace then
+                    trace[#trace + 1] = {e = "grind", t = t, secs = spot.secs, to = need, task = task, at = task.id,
+                        site = spot.site, mob = self:_mobOf(sites[spot.site]), kills = ceil(spot.kills), gap = false,
+                        fromLevel = level, way = spot.tr}
+                end
+                t = t + spot.secs
+                grind = grind + spot.secs
+                totalXp = totalXp + spot.xp
+                level, xp = need, 0.0
+            elseif level < need then
                 local secs, gained = self:GrindSecs(level, xp, need)
                 if trace then
                     local at, gs, mob, kills, gap = self:_grindPlace(seq, i, hist, level, need, secs, task,
@@ -711,7 +866,7 @@ function Planner:Simulate(seq, limit, trace, chosen, wantState)
                 tTalk = tTalk + TALK_SECS
                 accepted[quest.id] = true
                 openQuests = openQuests + 1
-                if openQuests > LOG_LIMIT then t = t + 900.0; tOther = tOther + 900.0 end
+                if openQuests > logLimit then t = t + 900.0; tOther = tOther + 900.0 end
                 if trace then trace[#trace + 1] = {e = "accept", t = t, task = task, site = site, level = level} end
             elseif kind == "O" then
                 if rem > 0 then
@@ -1355,10 +1510,11 @@ local function flightNet(data, known, cont)
 end
 
 -- Seconds from (ax, ay) to (bx, by) on one continent: on foot or by the known flight points (rules of Planner:Travel).
+-- Also returns the two flight points (entries of net.list), nil on foot.
 local function travelSecs(net, ax, ay, bx, by)
     local run = hypot(ax - bx, ay - by) * DETOUR / RUN_SPEED
     if run < 150.0 or #net.list < 2 then return run end
-    local best = run
+    local best, from, to = run, nil, nil
     for i, a in ipairs(net.list) do
         local sai = hypot(ax - a.x, ay - a.y) * DETOUR / RUN_SPEED
         if sai < best then
@@ -1366,21 +1522,56 @@ local function travelSecs(net, ax, ay, bx, by)
                 local mij = net.m[i][j]
                 if i ~= j and mij then
                     local c = sai + mij + hypot(b.x - bx, b.y - by) * DETOUR / RUN_SPEED + FLIGHT_OVERHEAD
-                    if c < best then best = c end
+                    if c < best then best, from, to = c, a, b end
                 end
             end
         end
     end
-    return best
+    return best, from, to
+end
+P.TravelSecs = travelSecs
+
+-- The net of a continent, kept in `cache` ({[continent] = net}, optional) as long as the known points stay the same.
+local function netOf(data, known, cont, cache)
+    if not cache or cont == nil then return flightNet(data, known, cont) end
+    if not cache[cont] then cache[cont] = flightNet(data, known, cont) end
+    return cache[cont]
+end
+P.FlightNet = netOf
+
+-- Flight master and innkeeper of the data set as the interface needs them: {kind, node, npc, name, zone, zx, zy, x, y}.
+local function service(data, kind, npc, pidx, name, node)
+    local pl = data.places[pidx]
+    if not pl then return nil end
+    return {kind = kind, npc = npc, node = node, name = name, zone = pl[1], zx = pl[2], zy = pl[3], x = pl[4], y = pl[5],
+        continent = data.zones[pl[1]] and data.zones[pl[1]].c, who = {"n", npc}}
+end
+local function nameOf(rec, fallback)
+    if not rec then return fallback end
+    return rec.de and rec.de ~= "" and rec.de or rec.n
+end
+function P.FlightRecord(data, node)
+    for _, f in ipairs(data.travel.flight) do
+        if f[1] == node then
+            return service(data, "flight", f[2], f[3], string.match(nameOf(data.travel.nodes[node], "?"), "^[^,]*"), node)
+        end
+    end
+end
+function P.InnRecord(data, npc)
+    for _, i in ipairs(data.travel.inns) do
+        if i[1] == npc then return service(data, "inn", npc, i[2], nameOf(data.npcs[npc], "NPC " .. npc)) end
+    end
 end
 
 -- The best ship or zeppelin from continent `from` to `to` for a character in `state` ({x, y, nodes, bind, hearthIn}, as
 -- Planner:Simulate returns it), who wants to get to the world position (tx, ty) on the other continent. The best one
 -- minimises leg + wait + ride + the way from its arrival to (tx, ty). Returns {secs = leg + wait + ride, leg, ride, x, y
 -- (the arrival), hearth (true when the hearthstone is used for the leg), hearthIn (cooldown left on arrival), transport
--- (index in data.travel.transports)}. Without a connection in the data: the fallback seconds, standing at (tx, ty).
+-- (index in data.travel.transports), onward = seconds from the arrival to (tx, ty), depart, arrive = place indexes,
+-- flight, onwardFlight = {from, to} flight masters of the two ways or nil}. state.nets: cache for the flight nets.
+-- Without a connection in the data: the fallback seconds, standing at (tx, ty).
 function P.Crossing(data, state, from, to, tx, ty)
-    local netFrom, netTo = flightNet(data, state.nodes, from), flightNet(data, state.nodes, to)
+    local netFrom, netTo = netOf(data, state.nodes, from, state.nets), netOf(data, state.nodes, to, state.nets)
     local inn
     if state.bind and (state.hearthIn or 0) <= 0 then
         for _, i in ipairs(data.travel.inns) do
@@ -1395,17 +1586,20 @@ function P.Crossing(data, state, from, to, tx, ty)
             local a, b = data.places[pair[1]], data.places[pair[2]]
             local za, zb = a and data.zones[a[1]], b and data.zones[b[1]]
             if za and zb and za.c == from and zb.c == to then
-                local leg, hearth = 0.0, false
-                if state.x and state.y then leg = travelSecs(netFrom, state.x, state.y, a[4], a[5]) end
+                local leg, hearth, f1, f2 = 0.0, false, nil, nil
+                if state.x and state.y then leg, f1, f2 = travelSecs(netFrom, state.x, state.y, a[4], a[5]) end
                 if inn then
-                    local alt = HEARTH_CAST + travelSecs(netFrom, inn[4], inn[5], a[4], a[5])
-                    if alt < leg - HEARTH_MIN_SAVING then leg, hearth = alt, true end
+                    local alt, g1, g2 = travelSecs(netFrom, inn[4], inn[5], a[4], a[5])
+                    alt = HEARTH_CAST + alt
+                    if alt < leg - HEARTH_MIN_SAVING then leg, hearth, f1, f2 = alt, true, g1, g2 end
                 end
                 local secs = leg + P.TRANSPORT_WAIT + t[3]
-                local total = secs + travelSecs(netTo, b[4], b[5], tx, ty)
+                local onward, o1, o2 = travelSecs(netTo, b[4], b[5], tx, ty)
+                local total = secs + onward
                 if not best or total < best.total then
                     best = {total = total, secs = secs, leg = leg, ride = t[3], x = b[4], y = b[5], hearth = hearth,
-                        transport = index}
+                        transport = index, onward = onward, depart = pair[1], arrive = pair[2],
+                        points = {f1, f2}, onwardPoints = {o1, o2}}
                 end
             end
         end
@@ -1417,5 +1611,10 @@ function P.Crossing(data, state, from, to, tx, ty)
     best.hearthIn = best.hearth and max(0.0, HEARTH_COOLDOWN - (best.secs - HEARTH_CAST))
         or max(0.0, (state.hearthIn or 0.0) - best.secs)
     best.total = nil
+    local function flight(points)
+        return points[1] and {P.FlightRecord(data, points[1].node), P.FlightRecord(data, points[2].node)} or nil
+    end
+    best.flight, best.onwardFlight = flight(best.points), flight(best.onwardPoints)
+    best.points, best.onwardPoints = nil, nil
     return best
 end

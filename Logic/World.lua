@@ -18,6 +18,8 @@ local _, NS = ...
 -- entrance (optional, place indexes): a dungeon quest's objective without a place lies in the dungeon there.
 -- only (optional, a set of quest ids): the world holds these quests and no others, wherever they lie (a dungeon route
 -- passes the quests of the dungeon with their prerequisites and the zones of all their places).
+-- also (optional, a set of quest ids): quests that belong to the world although they lie outside the zones, as far as they
+-- are within reach (prerequisites of the start path for a character who left it, see Route.LeaveStart).
 -- openContinent (optional, default off): a quest still has to START inside the zones, but its objectives and its turn-in
 -- may lie in any other zone of the same continent (the capitals included); without it they strike the quest
 -- ("outside"). The flight points and inns of the zones the quests touch join the services, so the planner can fly there.
@@ -155,6 +157,7 @@ function W.New(data, opts)
     self.open = opts.openContinent and true or false
     self.sortOnly = opts.sortOnly and setOf(opts.sortOnly) or nil
     self.only = opts.only
+    self.also = opts.also or {}
     self.entrance = opts.entrance        -- places of the dungeon of a dungeon route: where its objectives without a place are
     self.maxQuestLevel = opts.maxQuestLevel or 20
     self.minQuestLevel = opts.minQuestLevel or 0      -- lower quests are left out silently, unless one is a prerequisite
@@ -499,6 +502,7 @@ function World:_candidate(rec, qid)
     if z == W.SEASONAL_SORT or (kinds.event and (z or 0) < 0) then return false end
     if self.sortOnly ~= nil and not self.sortOnly[z or false] then return false end
     if self.only then return qid ~= nil and self.only[qid] == true end
+    if qid and self.also[qid] then return true end
     if z and self.zones[z] then return true end
     -- a quest in the log may lie anywhere within reach (openContinent: the continent), the others must touch the zones
     local fits = qid and self.active[qid] and self._within or self._inside
@@ -614,7 +618,8 @@ function World:_build()
             local quest = built[qid]
             if quest then
                 for _, other in ipairs(quest.excl or {}) do
-                    if completed[other] and not self.active[qid] then      -- the character took the other one
+                    -- the character took the other one: turned in, or in the log (whatever the ids are)
+                    if (completed[other] or self.active[other]) and not self.active[qid] then
                         self.skipped[qid] = "schließt sich mit " .. other .. " aus"
                         self.skipCode[qid] = {"excl", other}
                         built[qid] = nil
@@ -636,10 +641,12 @@ function World:_build()
         local quest = built[qid]
         if quest then
             self.questIds[#self.questIds + 1] = qid
-            local single = {}
+            local single, satisfied = {}, false
             for _, p in ipairs(quest.pre_single or {}) do
+                if completed[p] then satisfied = true end                 -- one of them is enough
                 if built[p] then single[#single + 1] = p end
             end
+            if satisfied then single = {} end
             quest.pre_single = single
             for _, t in ipairs(quest.tasks) do
                 self.tasks[#self.tasks + 1] = t
@@ -680,7 +687,7 @@ function World:_makeQuest(qid, rec, children)
     -- accept
     local acc = newTask("A", quest)
     -- a quest in the log is accepted already: its quest giver may stand outside the zones (like a turn-in)
-    acc.sites = self:_singleSites(rec.s, self.active[qid])
+    acc.sites = self:_singleSites(rec.s, self.active[qid] or self.also[qid])
     if #acc.sites == 0 then
         for _, ent in ipairs(rec.s or {}) do
             if ent[1] == "i" then
@@ -957,6 +964,47 @@ function World:_link()
     end
 end
 
+-- "One of these quests" is linked to the first of them. When that one will not be done (avoid(qid) is true: left out by the
+-- player, waiting), the quest comes after another one that will. Before a planner is built on the world.
+function World:Relink(avoid)
+    local tasks = self.tasks
+    local function drop(list, value)
+        for i = #list, 1, -1 do if list[i] == value then table.remove(list, i) end end
+    end
+    local function reaches(from, to)
+        local seen, stack = {}, {from}
+        while #stack > 0 do
+            local cur = table.remove(stack)
+            if cur == to then return true end
+            for _, n in ipairs(tasks[cur].succs) do
+                if not seen[n] then seen[n] = true; stack[#stack + 1] = n end
+            end
+        end
+        return false
+    end
+    for _, qid in ipairs(self.questIds) do
+        local quest = self.quests[qid]
+        local list = quest.pre_single or {}
+        if #list > 1 then
+            local first = math.min(unpack(list))
+            local best
+            if avoid(first) then
+                for _, p in ipairs(list) do
+                    if not avoid(p) and (best == nil or p < best) then best = p end
+                end
+            end
+            if best then
+                local old, new, accept = self.quests[first].turnin, self.quests[best].turnin, quest.accept
+                drop(old.succs, accept.id); drop(accept.preds, old.id)
+                if not contains(new.succs, accept.id) and not reaches(accept.id, new.id) then
+                    new.succs[#new.succs + 1] = accept.id
+                    accept.preds[#accept.preds + 1] = new.id
+                end
+            end
+        end
+    end
+end
+
 -- The task of a quest by its stable key: kind "A" (accept), "T" (turn-in) or "O" with the objective index (1-based).
 function World:FindTask(questId, kind, obj)
     local quest = self.quests[questId]
@@ -995,6 +1043,56 @@ function World:Services()
         end
     end
     return out
+end
+
+-- Places with creatures to kill for experience: every area of the zones of this world, of the zones its quests touch and
+-- of `here` (the zone the character stands in, optional), out of dungeons, without elite or friendly creatures. Adds the
+-- sites the world does not have yet; returns the list of site ids. Before a planner is built on the world.
+local placesOfZone = setmetatable({}, {__mode = "k"})        -- per data set: {[zone] = {place indexes with creatures}}
+function World:GrindSites(here)
+    local index = placesOfZone[self.data]
+    if not index then
+        index = {}
+        for pidx, p in ipairs(self.places) do
+            local level = p[PL_LV] or 0
+            if level > 0 and level <= W.MAX_CREATURE_LEVEL and not truthy(p[PL_EL]) and not truthy(p[PL_D]) and p[PL_S] then
+                index[p[PL_Z]] = index[p[PL_Z]] or {}
+                table.insert(index[p[PL_Z]], pidx)
+            end
+        end
+        placesOfZone[self.data] = index
+    end
+    local own = self.data.faction or "H"
+    local function hostile(site)
+        local any = false
+        for _, c in ipairs(site.comp) do
+            local npc = c.kind == "n" and self.npcs[c.id]
+            if npc then
+                if npc.f and string.find(npc.f, own, 1, true) then return false end
+                any = true
+            end
+        end
+        return any
+    end
+    local zones = {}
+    for z in pairs(self.zones) do zones[z] = true end
+    for z in pairs(self.touched) do zones[z] = true end
+    if here then zones[here] = true end
+    local have = {}
+    for i, s in ipairs(self.sites) do
+        if s.kind == "area" and s.ref then have[s.ref[2]] = i end
+    end
+    local list, order = {}, {}
+    for z in pairs(zones) do order[#order + 1] = z end
+    table.sort(order)
+    for _, z in ipairs(order) do
+        for _, pidx in ipairs(index[z] or {}) do
+            local sid = have[pidx] or self:_areaSite(pidx, "", nil)
+            local s = self.sites[sid]
+            if s.level > 0 and not s.elite and s.dungeon == 0 and hostile(s) then list[#list + 1] = sid end
+        end
+    end
+    return list
 end
 
 -- {[from node] = {[to node] = seconds}} for direct paths between the given nodes.

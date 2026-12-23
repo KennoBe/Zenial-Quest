@@ -103,29 +103,43 @@ local function objectives(id)
     return out
 end
 
--- The quest log: {[quest id] = {complete = bool, level = n, objectives = {{type, done, need, finished}}}}.
+-- The quest log: {[quest id] = {complete = bool, level = n, objectives = {{type, done, need, finished}}}}, and how many
+-- places of it are in use: every quest counts, also those the data set does not have; headers and hidden entries do not.
 function A.Log()
-    local out = {}
+    local out, used = {}, 0
     local total = call(api(C_QuestLog, "GetNumQuestLogEntries"))
     if not num(total) then total = call(_G.GetNumQuestLogEntries) end
     total = num(total) or 0
     for i = 1, math.min(total, 300) do
-        local id, level, header
+        local id, level, header, hidden
         local info = call(api(C_QuestLog, "GetInfo"), i)
         if type(info) == "table" then
-            id, level, header = num(info.questID), num(info.level), info.isHeader
+            id, level, header, hidden = num(info.questID), num(info.level), info.isHeader, info.isHidden
         else
             local _, l, _, h, _, _, _, qid = call(_G.GetQuestLogTitle, i)
             id, level, header = num(qid), num(l), h
         end
         if id and id > 0 and not header then
+            if secret(hidden) or not hidden then used = used + 1 end
             local complete = call(api(C_QuestLog, "IsComplete"), id)
             local failed = call(api(C_QuestLog, "IsFailed"), id)
             complete = not secret(complete) and complete == true
             out[id] = {complete = complete, failed = not complete and not secret(failed) and failed == true, level = level, objectives = objectives(id)}
         end
     end
-    return out
+    return out, used
+end
+
+-- Places of the quest log, nil when the client does not say it.
+function A.LogMax()
+    local n = num(call(api(C_QuestLog, "GetMaxNumQuestsCanAccept")))
+    return n and n > 0 and n or nil
+end
+
+-- Whether the character sits on a flight (the position on the way means nothing for the path).
+function A.OnTaxi()
+    local on = call(_G.UnitOnTaxi, "player")
+    return not secret(on) and (on == true or on == 1)
 end
 
 -- Known flight points while the flight map is open: {[node id] = true} or nil.

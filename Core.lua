@@ -70,12 +70,12 @@ local function readState(extraCompleted)
     local mapID, x, y = A.Position()
     local completed = A.Completed()
     for qid in pairs(extraCompleted or {}) do completed[qid] = true end
-    local log = A.Log()
+    local log, used = A.Log()
     for qid in pairs(completed) do log[qid] = nil end
     -- the hearthstone counts only when the character has it and the inn it is bound to is known
     local hearthIn = Q.char.bind and A.HearthIn() or nil
     return {level = p.level, xp = p.xp, mapID = mapID, x = x, y = y, completed = completed, log = log,
-        nodes = Q.char.nodes, bind = hearthIn and Q.char.bind or nil, hearthIn = hearthIn}, p
+        logUsed = used, logMax = A.LogMax(), nodes = Q.char.nodes, bind = hearthIn and Q.char.bind or nil, hearthIn = hearthIn}, p
 end
 
 -- How many an objective asks for, where the data set does not say it: the log tells it, and the next plan of any
@@ -128,10 +128,24 @@ local function questClass(p)
     return Q.db.settings.classQuests == false and 0 or p.class
 end
 
+-- A character who came to the addon late leaves the start path when a zone block brings the levels sooner. The answer is
+-- kept per character (until "automatic" is chosen anew); while it is no, the question comes back with the next level.
+local leaveAsked
+local function leftStart() return Q.char.leftStart == true and Q.db.settings.goal ~= "komplett" end
+local function askLeaveStart(state, p, closed)
+    local s = Q.db.settings
+    if s.goal == "komplett" or Q.char.leftStart or Q.char.pinnedSection or leaveAsked == state.level then return end
+    leaveAsked = state.level
+    Q.char.leftStart = NS.Route.LeaveStart({faction = p.faction, race = p.race, class = p.class, goal = s.goal, state = state,
+        dungeons = s.dungeons, elite = s.elite, classQuests = s.classQuests, skipQuests = Q.char.skipQuests,
+        skipSteps = Q.char.skipSteps, counts = Q.db.counts, closed = closed, yield = slice}) or nil
+end
+
 local function planSection(state, p, data, closed)
     local s = Q.db.settings
+    askLeaveStart(state, p, closed)
     local section = NS.Route.FindSection({faction = p.faction, race = p.race, class = questClass(p), goal = s.goal, state = state,
-        current = Q.char.section, pinned = Q.char.pinnedSection, closed = closed})
+        current = Q.char.section, pinned = Q.char.pinnedSection, closed = closed, leaveStart = leftStart()})
     if section and Q.char.pinnedSection and section.key ~= Q.char.pinnedSection then
         Q.char.pinnedSection = nil                  -- the chosen block is done or no longer fits the level
     end
@@ -148,13 +162,13 @@ local function planSection(state, p, data, closed)
     return route, tag
 end
 
--- Quests that will not come: they keep no section open. The left-out ones and those of the sections found empty. Plan and
+-- Quests that will not come: they keep no section open. The left-out ones with what needs them (Route.Closed) and those of
+-- the sections found empty. Plan and
 -- update must ask with the same set, else they choose different sections and every event plans anew.
 local empty = {}
-local function closedQuests()
-    local out = {}
+local function closedQuests(state, p)
+    local out = NS.Route.Closed({faction = p.faction, state = state, skipQuests = Q.char.skipQuests, skipSteps = Q.char.skipSteps})
     for qid in pairs(empty) do out[qid] = true end
-    for qid in pairs(Q.char.skipQuests) do out[qid] = true end
     return out
 end
 
@@ -167,10 +181,10 @@ local function planJob()
     learnCounts(data, state.log)
     local route, tag
     for _ = 1, SECTION_TRIES do
-        local found, foundTag = planSection(state, p, data, closedQuests())
+        local found, foundTag = planSection(state, p, data, closedQuests(state, p))
         if not found then break end
         route, tag = found, foundTag
-        if #route.steps > 0 then break end
+        if #route.steps > 0 or #route.deferred > 0 then break end     -- deferred: the accepts wait for a place in the log
         if string.find(route.section.key, "@", 1, true) then
             Q.char.section = string.gsub(route.section.key, "@%d+$", "")
             Q.char.pinnedSection = nil              -- the one zone chosen is done: the block goes on with its others
@@ -196,12 +210,17 @@ local function planJob()
     notify("plan")
 end
 
+local offTheWay = false       -- the character left the way to the next step (watchWay below)
+
 local function updateJob()
+    local reconsider = offTheWay
+    offTheWay = false
     if not Q.route then return planJob() end
     local state, p = readState(turnedIn)
     -- another start path or zone block fits now (level up, the block is done, another zone): plan anew
     local section = NS.Route.FindSection({faction = p.faction, race = p.race, class = questClass(p),
-        goal = Q.db.settings.goal, state = state, current = Q.route.section and Q.route.section.key, pinned = Q.char.pinnedSection, closed = closedQuests()})
+        goal = Q.db.settings.goal, state = state, current = Q.route.section and Q.route.section.key, pinned = Q.char.pinnedSection, closed = closedQuests(state, p),
+        leaveStart = leftStart()})
     -- after an empty plan "no section" is no news: only another section or a step (a quest in the log) is
     if not (Q.emptyPlan and not section)
         and (not section or not Q.route.section or section.key ~= Q.route.section.key) then return planJob() end
@@ -211,7 +230,12 @@ local function updateJob()
     if #Q.route.steps > 0 then Q.emptyPlan = false end
     Q.char.order = Q.route:Keys()
     notify("update")
-    if Q.route.rebuild then want("plan") end
+    if Q.route.rebuild then
+        want("plan")
+    elseif reconsider and Q.route:Reconsider() then
+        Q.char.order = Q.route:Keys()
+        notify("improve")
+    end
 end
 
 local function improveJob()
@@ -297,19 +321,20 @@ function Q.SectionChoices()
     local state, p = readState(turnedIn)
     if not p.faction then return {} end
     return NS.Route.SectionChoices({faction = p.faction, race = p.race, goal = Q.db.settings.goal, state = state,
-        current = Q.char.section, pinned = Q.char.pinnedSection, closed = closedQuests()})
+        current = Q.char.section, pinned = Q.char.pinnedSection, closed = closedQuests(state, p)})
 end
 -- Dungeons with quests for the character, to choose a dungeon route in the step window.
 function Q.DungeonChoices()
     local state, p = readState(turnedIn)
     if not p.faction then return {} end
     return NS.Route.DungeonChoices({faction = p.faction, race = p.race, class = questClass(p), state = state,
-        closed = closedQuests()})
+        closed = closedQuests(state, p)})
 end
 function Q.PinnedSection() return Q.char and Q.char.pinnedSection end
 function Q.PinSection(key)
     Q.char.pinnedSection = key
     Q.char.section = nil                        -- "automatic" chooses anew by level and zone
+    Q.char.leftStart, leaveAsked = nil, nil
     want("plan")
 end
 
@@ -400,12 +425,56 @@ driver:SetScript("OnEvent", function(_, event, arg)
         if Q.status ~= "loading" then pendingAt = A.Now() end
     end
 end)
--- the update after a burst of events
+
+-- The way to the next step: when the character has moved clearly away from it (or used the hearthstone), the times are
+-- wrong. Then the state is read again and near tasks may come first (Route:Reconsider, only for a real saving). Small
+-- movements and roaming in the area of the step do not count.
+Q.WATCH_EVERY = 2           -- seconds between two looks
+Q.OFF_WAY_YARDS = 150       -- further from the goal than the nearest point reached so far
+Q.OFF_WAY_PAUSE = 10        -- seconds between two reactions
+local watchAt, reactedAt, watched, nearest, flying = 0, -100, nil, nil, false
+local function watchWay(now)
+    if now - watchAt < Q.WATCH_EVERY then return end
+    watchAt = now
+    if Q.status ~= "ready" or not Q.route then return end
+    if A.OnTaxi() then flying = true; return end
+    if flying then                                              -- landed
+        flying, watched = false, nil
+        pendingAt = pendingAt or now
+        return
+    end
+    local step = Q.route.steps[1]
+    local lead = step and step.lead
+    local site = lead and lead.site or (step and step.site)
+    if job or pendingAt or not (site and site.x) or A.Combat() or A.Instance() then return end
+    if lead and lead.kind == "H" and (A.HearthIn() or 0) > 0 and now - reactedAt >= Q.OFF_WAY_PAUSE then
+        reactedAt = now
+        pendingAt = now
+        return
+    end
+    local mapID, x, y = A.Position()
+    local world = Q.route.world
+    local px, py, continent = world:PosOnMap(mapID, x, y)
+    if not px or continent ~= world:Continent(site.zone) then watched = nil; return end
+    local dist = math.sqrt((px - site.x) ^ 2 + (py - site.y) ^ 2)
+    local key = step.key .. ":" .. math.floor(site.x) .. ":" .. math.floor(site.y)
+    if watched ~= key then watched, nearest = key, dist end
+    nearest = math.min(nearest, dist)
+    if dist > nearest + Q.OFF_WAY_YARDS + (site.spread or 0) and now - reactedAt >= Q.OFF_WAY_PAUSE then
+        nearest, reactedAt = dist, now
+        offTheWay = true
+        want("update")
+    end
+end
+
+-- the update after a burst of events; in the air it waits for the landing
 driver:SetScript("OnUpdate", function()
-    if pendingAt and A.Now() - pendingAt >= Q.UPDATE_DELAY and not (errorAt and A.Now() - errorAt < Q.ERROR_PAUSE) then
+    local now = A.Now()
+    if pendingAt and now - pendingAt >= Q.UPDATE_DELAY and not (errorAt and now - errorAt < Q.ERROR_PAUSE) and not A.OnTaxi() then
         pendingAt = nil
         want("update")
     end
+    if Q.char then watchWay(now) end
 end)
 
 SLASH_ZENIALQUEST1 = "/zq"

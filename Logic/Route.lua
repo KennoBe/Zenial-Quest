@@ -9,6 +9,9 @@ local _, NS = ...
 --                                                -- order had to change (a new quest in the log)
 --       route.steps, route.offPath               -- for the interface
 --       route:Improve(passes)                    -- background improvement; true when the order changed
+--       route:Reconsider()                       -- the character is off the way: near tasks first; true when the order
+--                                                -- changed (only for a saving of SWITCH_SAVING)
+--       route.logUsed, route.logMax              -- places of the quest log
 --
 -- input = {faction = "H" | "A", race = bit, class = bit, goal = "schnell" | "komplett", dungeons, elite,
 --          classQuests (default true), skipQuests = {[qid] = true}, skipSteps = {[step key] = true},
@@ -16,11 +19,15 @@ local _, NS = ...
 --          order = saved list of step keys or nil, yield = function or nil, state = state}
 -- state = {level, xp, mapID, x, y (0..1 on that map), completed = {[qid] = true}, nodes = {[node id] = true},
 --          bind = inn npc id of the hearthstone or nil, hearthIn = seconds until it is ready or nil,
+--          logUsed, logMax = places of the quest log in use (every quest, also those the data does not have) and in all
+--          (without them: the quests of `log` and 20),
 --          log = {[qid] = {complete = bool, objectives = {{type = "monster" | "item" | "object" | "event" | "log",
 --          done = number, need = number, finished = bool}, ...}}}}
 --
 -- A step key is "<quest id>A", "<quest id>T" or "<quest id>O<n>" as in Data/StartPaths.lua.
 -- steps[1] may be a step without a quest: kind = "R" (ship, zeppelin) or "G" (kills until level `to`).
+-- steps[1].lead = how the way to it starts, when not on foot: {kind = "F" (go to the flight master and fly) | "H" (use the
+-- hearthstone), site = where to go now (nil for "H"), from, to = flight masters or the inn (Planner.FlightRecord, InnRecord)}.
 -- steps[i] = {key, kind = "A" | "O" | "T", quest = id, obj = n or nil, unit, task, site = site table or nil,
 --             have, need (from the log, objectives only), onTheWay (the simulation expects it done on the way),
 --             before = {events before the step: {e = "grind" | "travel" | "hearth" | "flightpoint" | "bind", ...}},
@@ -28,12 +35,14 @@ local _, NS = ...
 -- offPath[i] = {quest = id, code, arg}: quests of the region that are not in the path, and quests in the log outside
 --              it. Codes: the world's (see World.lua) plus "slow" (dropped by goal schnell, start path), "skipped"
 --              (the player left it out), "skipStep" (only the step `key` is left out), "needs" (its prerequisite
---              arg was left out), "skipGrind" (kills until level arg left out, no quest), "failed" (in the log, but failed), "region" (in the log, but outside the region of the path).
+--              arg was left out), "waits" (it needs quest arg, which waits itself), "waitStep" (the turn-in waits for the
+--              left-out step arg), "logFull" (its accept waits for a free place in the log), "skipGrind" (kills until level arg left out, no quest), "failed" (in the log, but failed), "region" (in the log, but outside the region of the path).
 local R = {}
 NS.Route = R
 
 R.MAX_QUEST_LEVEL = 20       -- as the start paths (stage 3: one region per race start)
 R.SWITCH_SAVING = 30.0       -- a better order replaces the shown one only when it saves at least this many seconds
+R.LOG_MAX = 20               -- places of the quest log when the state does not say it
 
 local Route = {}
 Route.__index = Route
@@ -50,6 +59,53 @@ local function parseKey(key)
     return tonumber(qid), kind, tonumber(obj)
 end
 R.ParseKey = parseKey
+
+-- Quests that will not come as long as the player leaves out what he left out: the quests, those with a left-out objective
+-- that is still open, and every quest that needs one of them. They keep no section open (closed of FindSection).
+-- input: faction, state, skipQuests, skipSteps
+local followers = setmetatable({}, {__mode = "k"})           -- per data set: {[quest id] = {quests that name it as prerequisite}}
+function R.Closed(input)
+    local data = NS.Data and NS.Data[input.faction]
+    local st = input.state or {}
+    local completed, log = st.completed or {}, st.log or {}
+    local out, todo = {}, {}
+    local function close(qid) if not out[qid] then out[qid] = true; todo[#todo + 1] = qid end end
+    for qid in pairs(input.skipQuests or {}) do close(qid) end
+    for key in pairs(input.skipSteps or {}) do
+        local qid, kind, obj = parseKey(key)
+        if kind == "O" and not completed[qid] then
+            local entry = log[qid]
+            local o = entry and entry.objectives and entry.objectives[obj]
+            if not (entry and entry.complete) and not (o and (o.finished or ((o.need or 0) > 0 and (o.done or 0) >= o.need))) then
+                close(qid)
+            end
+        end
+    end
+    if not data or #todo == 0 then return out end
+    local index = followers[data]
+    if not index then
+        index = {}
+        for qid, rec in pairs(data.quests) do
+            for _, list in ipairs({rec.pg or {}, rec.ps or {}}) do
+                for _, p in ipairs(list) do index[p] = index[p] or {}; table.insert(index[p], qid) end
+            end
+        end
+        followers[data] = index
+    end
+    while #todo > 0 do
+        local p = table.remove(todo)
+        for _, qid in ipairs(not completed[p] and index[p] or {}) do
+            local rec, shut = data.quests[qid], false
+            for _, q in ipairs(rec.pg or {}) do shut = shut or (out[q] and not completed[q]) end
+            if not shut and #(rec.ps or {}) > 0 then         -- one of them is enough
+                shut = true
+                for _, q in ipairs(rec.ps) do shut = shut and out[q] and not completed[q] end
+            end
+            if shut and not completed[qid] and not log[qid] then close(qid) end
+        end
+    end
+    return out
+end
 
 -- The start of the faction whose race bit matches, or nil (Skyborne).
 function R.FindStart(faction, race)
@@ -132,7 +188,9 @@ end
 -- it are open, else a zone block (Data/Blocks.lua) of the goal whose levels fit, the one with the character's zone
 -- first. nil when nothing fits (no blocks, or above all of them).
 -- input: faction, race, goal, state = {level, mapID, completed}, current = key of the section shown now (kept while
--- it still fits, so walking into another zone does not swap the block), closed = {[qid] = true} (see hasOpen)
+-- it still fits, so walking into another zone does not swap the block), closed = {[qid] = true} (see hasOpen),
+-- leaveStart = true: not the start path (see LeaveStart); the block then has needed = {[qid] = true}, the open quests of
+-- the start path that quests of the block need
 -- Returns {key, kind = "start" | "block", zones, lo, hi, from, to, steps, fastSteps, open}. A block key is
 -- "<start>:<goal><n>", the key of one zone of it "<start>:<goal><n>@<zone>".
 function R.FindSection(input)
@@ -166,7 +224,7 @@ function R.FindSection(input)
     end
     -- without a choice that fits: the start path first
     local start = R.FindStart(input.faction, input.race)
-    if start and not best then
+    if start and not best and not input.leaveStart then
         local path = start.goals[goal] or start.goals.schnell
         if path and hasOpen(path.steps, completed, input.closed) and (level < path.level
             or (level < path.level + R.START_OVERRUN and anyIn(path.steps, st.log or {}))) then
@@ -190,7 +248,8 @@ function R.FindSection(input)
     if not best then return nil end
     local b = chain[best]
     return {key = prefix .. best, kind = "block", zones = b.zones, lo = b.lo, hi = b.hi, from = b.from, to = b.to,
-        steps = b.steps, fastSteps = goal == "schnell" and b.steps or nil, open = b.open and true or false}
+        steps = b.steps, fastSteps = goal == "schnell" and b.steps or nil, open = b.open and true or false,
+        needed = input.leaveStart and start and R.NeededOfStart(input, start, b) or nil}
 end
 
 -- ------------------------------------------------------------------ dungeon routes
@@ -386,6 +445,69 @@ function R.SectionChoices(input)
     return list
 end
 
+-- ------------------------------------------------------------------ a character who comes to the addon late
+-- Open quests of the start path that open quests of the block need (direct or through others): a set, or nil.
+function R.NeededOfStart(input, start, block)
+    local data = NS.Data and NS.Data[input.faction]
+    if not data then return nil end
+    local completed = input.state and input.state.completed or {}
+    local path, list, own = start.goals[input.goal] or start.goals.schnell, {}, {}
+    for _, key in ipairs(block.steps) do
+        local qid, kind = parseKey(key)
+        if kind == "A" and not completed[qid] and data.quests[qid] then list[#list + 1] = qid; own[qid] = true end
+    end
+    local all, out = withPrerequisites(data, list, input, completed), nil
+    for _, key in ipairs(path and path.steps or {}) do
+        local qid = parseKey(key)
+        if all[qid] and not own[qid] then out = out or {}; out[qid] = true end
+    end
+    return out
+end
+
+-- Seconds until the route reaches the level (kills after its end when it does not).
+local function secondsTo(route, target)
+    local trace = {}
+    local secs, last = route.planner:Simulate(route.shown, nil, trace)
+    for _, ev in ipairs(trace) do
+        if ev.e == "level" and ev.level >= target then return ev.t end
+        if ev.e == "grind" and ev.to >= target then return ev.t + ev.secs end
+    end
+    local level = math.floor(last + 1e-9)
+    return secs + route.planner:GrindToLevel(level, (last - level) * (route.world.xpForLevel[level] or 0), target)
+end
+
+-- Whether the rest of the start path is not worth it for this character: goal "schnell", several of its open quests lie far
+-- below the level, and the zone block that fits brings the next levels sooner. Plans both, so only when the caller has no
+-- answer yet. input as for FindSection and New.
+R.OUTGROWN = 5               -- levels a quest lies below the character
+R.OUTGROWN_QUESTS = 3
+function R.LeaveStart(input)
+    if input.goal == "komplett" or input.leaveStart then return false end
+    local st = input.state or {}
+    local level, completed, log = st.level or 1, st.completed or {}, st.log or {}
+    local data, section = NS.Data and NS.Data[input.faction], R.FindSection(input)
+    if not data or not section or section.kind ~= "start" then return false end
+    local low = 0
+    for _, key in ipairs(section.steps) do
+        local qid, kind = parseKey(key)
+        local rec = data.quests[qid]
+        if kind == "A" and rec and not completed[qid] and not log[qid] and not (input.closed and input.closed[qid])
+            and level - (rec.l or 1) > R.OUTGROWN then low = low + 1 end
+    end
+    if low < R.OUTGROWN_QUESTS then return false end
+    local function with(extra)
+        local out = {}
+        for k, v in pairs(input) do out[k] = v end
+        for k, v in pairs(extra) do out[k] = v end
+        return out
+    end
+    local block = R.FindSection(with({leaveStart = true}))
+    if not block or block.from > level + 1 then return false end
+    local target = math.floor(level) + 2
+    local stay = secondsTo(R.New(with({section = section})):Plan(), target)
+    return secondsTo(R.New(with({section = block})):Plan(), target) <= stay - R.SWITCH_SAVING
+end
+
 function R.New(input)
     local self = setmetatable({}, Route)
     self.input = input
@@ -415,14 +537,20 @@ function Route:_world()
     local class = input.class
     if input.classQuests == false then class = 0 end
     local dungeonRoute = section.kind == "dungeon"
+    self.worldActive = active
     self.world = NS.World.New(data, {race = input.race, class = class, zones = zones,
         maxQuestLevel = section.hi or R.MAX_QUEST_LEVEL, minQuestLevel = section.lo or 0,
         dungeons = dungeonRoute or input.dungeons, elite = dungeonRoute or input.elite, only = section.only,
-        entrance = section.entrance,
+        entrance = section.entrance, also = section.needed,
         openContinent = section.open, counts = input.counts,
         completed = self.state.completed or {}, active = active})
+    self:_reasons()
+    local skip, log = input.skipQuests or {}, self.state.log or {}
+    self.world:Relink(function(qid)
+        return skip[qid] or self.blocked[qid] or self.waiting[qid] or (log[qid] and log[qid].failed) or false
+    end)
     self.planner = NS.Planner.New(self.world, {live = true, yield = input.yield, yieldEvery = input.yieldEvery,
-        bindForReturns = true})
+        bindForReturns = true, game = true, grindSites = self.world:GrindSites(dataZone(data, self.state.mapID))})
 end
 
 -- Remaining units per objective task and the tasks that are done, from the log.
@@ -454,36 +582,49 @@ function Route:_progress()
     return remaining, done
 end
 
-function Route:_setState()
-    local st, world = self.state, self.world
-    local x, y
-    local zone = st.mapID and world:MapZone(st.mapID)
-    local continent
-    if zone and st.x and st.y then
-        x, y = world:WorldPos(zone, st.x * 100, st.y * 100)
-        continent = world.data.zones[zone] and world.data.zones[zone].c
+-- What is done, what waits for a left-out step and what cannot come: self.done, self.waiting, self.blocked.
+function Route:_reasons()
+    local remaining
+    remaining, self.done = self:_progress()
+    -- an objective the player left out: the quest cannot be turned in before it is done
+    self.waiting = {}
+    for key in pairs(self.input.skipSteps or {}) do
+        local qid, kind, obj = parseKey(key)
+        local task = kind == "O" and self.world:FindTask(qid, kind, obj)
+        if task and not self.done[task.id] and (not self.waiting[qid] or key < self.waiting[qid]) then self.waiting[qid] = key end
     end
-    local accepted = {}
-    for qid in pairs(st.log or {}) do
-        if world.quests[qid] then accepted[qid] = true end
-    end
-    local remaining, done = self:_progress()
-    self.done = done
     self.blocked = self:_blocked()
-    self.planner:SetState({x = x, y = y, continent = continent, level = st.level or 1, xp = st.xp or 0, accepted = accepted,
-        remaining = remaining, nodes = st.nodes, bind = st.bind, hearthIn = st.hearthIn})
+    return remaining
 end
 
--- Quests that cannot be accepted because the player left out a quest they need: {[qid] = the quest left out}. A quest in
--- the log is there already; one of several alternative prerequisites is enough.
+function Route:_setState()
+    local st, world = self.state, self.world
+    -- anywhere in the data set: outside the section too, else the ways would start where the section starts
+    local x, y, continent = world:PosOnMap(st.mapID, st.x, st.y)
+    local accepted, count = {}, 0
+    for qid in pairs(st.log or {}) do
+        count = count + 1
+        if world.quests[qid] then accepted[qid] = true end
+    end
+    self.logUsed, self.logMax = st.logUsed or count, st.logMax or R.LOG_MAX
+    local remaining = self:_reasons()
+    self.planner:SetState({x = x, y = y, continent = continent, level = st.level or 1, xp = st.xp or 0, accepted = accepted,
+        remaining = remaining, nodes = st.nodes, bind = st.bind, hearthIn = st.hearthIn, logUsed = self.logUsed,
+        logMax = self.logMax})
+end
+
+-- Quests that cannot be accepted because of another quest: {[qid] = {code = "needs", root = the quest the player left out}}
+-- or {code = "waits", root = the quest that waits for a left-out step or failed}. One of several alternative prerequisites
+-- is enough; a main quest only has to be in the log.
 function Route:_blocked()
-    local world, log = self.world, self.state.log or {}
-    local skip = self.input.skipQuests or {}
+    local world, log, completed = self.world, self.state.log or {}, self.state.completed or {}
+    local skip, waiting = self.input.skipQuests or {}, self.waiting
     local blocked = {}
-    if not next(skip) then return blocked end
     local function gone(p)
-        if not world.quests[p] or log[p] or (self.state.completed or {})[p] then return nil end
-        return (skip[p] and p) or blocked[p]
+        if not world.quests[p] or completed[p] then return nil end
+        if skip[p] then return {code = "needs", root = p} end
+        if waiting[p] or (log[p] and log[p].failed) then return {code = "waits", root = p} end
+        return blocked[p]
     end
     local again = true
     while again do
@@ -501,12 +642,18 @@ function Route:_blocked()
                     end
                     if all then why = first end
                 end
-                if not why and quest.parent and quest.parent ~= 0 then why = gone(quest.parent) end
+                if not why and quest.parent and quest.parent ~= 0 and not log[quest.parent] then why = gone(quest.parent) end
                 if why then blocked[qid] = why; again = true end
             end
         end
     end
     return blocked
+end
+
+-- Whether a step can still come: not done, not left out, and no turn-in that waits for a left-out objective.
+function Route:_open(task)
+    return not self.done[task.id] and not (self.input.skipSteps or {})[keyOf(task)]
+        and not (task.kind == "T" and self.waiting[task.quest.id])
 end
 
 -- Task ids of a list of step keys, without unknown, duplicate or finished ones.
@@ -526,14 +673,39 @@ end
 -- Drops what the game says is done and what the player left out.
 function Route:_filter(seq)
     local tasks, out = self.world.tasks, {}
-    local skipQ, skipS = self.input.skipQuests or {}, self.input.skipSteps or {}
+    local skipQ = self.input.skipQuests or {}
     local log, blocked = self.state.log or {}, self.blocked or {}
     for _, tid in ipairs(seq) do
         local task = tasks[tid]
         local qid = task.quest.id
-        if not self.done[tid] and not skipQ[qid] and not blocked[qid] and not skipS[keyOf(task)]
+        if self:_open(task) and not skipQ[qid] and not blocked[qid]
             and not (log[qid] and log[qid].failed) then out[#out + 1] = tid end
     end
+    return out
+end
+
+-- The order with every task after what it needs, otherwise unchanged. Also what it needs through a quest that is not in the
+-- order: a base order leaves such quests out, and there would be no place to put them in. (A prerequisite may also have
+-- moved to an alternative, World:Relink.)
+function Route:_ordered(seq)
+    local before, place, fine = self.planner.before, {}, true
+    for i, tid in ipairs(seq) do place[tid] = i end
+    for i, tid in ipairs(seq) do
+        for p in pairs(before[tid]) do
+            if place[p] and place[p] > i then fine = false end
+        end
+    end
+    if fine then return seq end
+    local state, out = {}, {}
+    local function put(tid)
+        if state[tid] then return end
+        state[tid] = true
+        for i = place[tid] + 1, #seq do                     -- the ones before it are there already
+            if before[tid][seq[i]] then put(seq[i]) end
+        end
+        out[#out + 1] = tid
+    end
+    for _, tid in ipairs(seq) do put(tid) end
     return out
 end
 
@@ -541,8 +713,27 @@ end
 function Route:_wanted(quest, fromStart)
     local qid = quest.id
     if self.section and self.section.all then return true end       -- a dungeon route: every quest of its world
+    if self.section and self.section.needed and self.section.needed[qid] then return true end
+    if self.required and self.required[qid] then return true end
     if self.input.goal ~= "komplett" and fromStart[qid] == nil and self.slow[qid] then return false end
     return self.input.goal == "komplett" or fromStart[qid] == true or quest.class_quest or quest.type ~= 0
+end
+
+-- Quests that the quests of the path need and that are still to be done: they belong in it too, also when the section's own
+-- order counts them as done in an earlier section or goal "schnell" found them slow. Else the follow-up could not be
+-- accepted. Once per plan.
+function Route:_require()
+    local world, before = self.world, self.planner.before
+    local skip, log, fromStart = self.input.skipQuests or {}, self.state.log or {}, self:_fromStart()
+    local required = {}
+    self.required = nil
+    for _, qid in ipairs(world.questIds) do
+        local quest = world.quests[qid]
+        if not log[qid] and not skip[qid] and not self.blocked[qid] and self:_wanted(quest, fromStart) then
+            for tid in pairs(before[quest.accept.id]) do required[world.tasks[tid].quest.id] = true end
+        end
+    end
+    self.required = required
 end
 
 function Route:_fromStart()
@@ -555,7 +746,7 @@ end
 -- log had brought it in), an objective that was done and is open again, a step the player took back.
 function Route:_repair(seq)
     local tasks, quests = self.world.tasks, self.world.quests
-    local skipS, log = self.input.skipSteps or {}, self.state.log or {}
+    local log = self.state.log or {}
     local have, order, seen = {}, {}, {}
     for _, tid in ipairs(seq) do
         have[tid] = true
@@ -566,7 +757,7 @@ function Route:_repair(seq)
     for _, qid in ipairs(order) do
         local quest, missing = quests[qid], {}
         for _, task in ipairs(quest.tasks) do
-            if not have[task.id] and not self.done[task.id] and not skipS[keyOf(task)] then missing[#missing + 1] = task end
+            if not have[task.id] and self:_open(task) then missing[#missing + 1] = task end
         end
         if #missing > 0 then
             fromStart = fromStart or self:_fromStart()
@@ -614,9 +805,7 @@ function Route:_insert(seq, quests)
     for _, quest in ipairs(quests) do
         local chain = {}
         for _, task in ipairs(quest.tasks) do
-            if not self.done[task.id] and not (self.input.skipSteps or {})[keyOf(task)] then
-                chain[#chain + 1] = task
-            end
+            if self:_open(task) then chain[#chain + 1] = task end
         end
         if #chain > 0 then seq = self.planner:_insertChain(seq, chain) end
     end
@@ -648,7 +837,8 @@ function Route:_slowSet()
     end
     for _, qid in ipairs(self.world.questIds) do
         local quest = self.world.quests[qid]
-        if not inPath[qid] and not quest.class_quest and quest.type == 0 then slow[qid] = true end
+        if not inPath[qid] and not quest.class_quest and quest.type == 0
+            and not (self.section.needed and self.section.needed[qid]) then slow[qid] = true end
     end
     return slow
 end
@@ -657,27 +847,40 @@ function Route:Plan()
     self.rebuild = false
     self.worldCompleted = {}
     for qid in pairs(self.state.completed or {}) do self.worldCompleted[qid] = true end
+    self.failed = {}
+    for qid, entry in pairs(self.state.log or {}) do self.failed[qid] = entry.failed or nil end
     self:_world()
     self:_setState()
     self.base = self:_base()
     self.slow = self:_slowSet()
-    local seq = self:_repair(self:_filter(self:_fromKeys(self.base)))
-    seq = self:_insert(seq, self:_missing(seq))
-    if not self.planner:Valid(seq) then                       -- a saved order from older data: start again
+    self:_require()
+    local seq = self:_filter(self:_fromKeys(self.base))
+    if self.input.order and not self.planner:Valid(seq) then  -- a saved order from older data: start again
         self.input.order = nil
         self.base = self:_base()
-        seq = self:_repair(self:_filter(self:_fromKeys(self.base)))
-        seq = self:_insert(seq, self:_missing(seq))
+        seq = self:_filter(self:_fromKeys(self.base))
     end
+    seq = self:_repair(self:_ordered(seq))
+    seq = self:_insert(seq, self:_missing(seq))
     self.seq = seq
     self:_describe()
     return self
 end
 
+-- Whether a quest that excludes this one is still in the world.
+function Route:_rival(quest)
+    for _, other in ipairs(quest.excl or {}) do
+        if self.world.quests[other] then return true end
+    end
+    return false
+end
+
 -- New state, same world. Puts in quests that are new in the log; returns true when the order changed.
 -- self.rebuild becomes true when a quest was turned in since the world was built that the world cannot follow by
--- itself: one outside the region (it may open quests the world struck) or one with exclusive partners. The caller
--- then runs Plan again in the background. Follow-up quests inside the region are in the world already.
+-- itself: one outside the region (it may open quests the world struck) or one with exclusive partners. The same for a quest
+-- that came into the log and is not in the world (or has exclusive partners there), for one that failed or was given up since,
+-- and when quests that had to wait can come again. The caller then runs Plan again in the background; a new plan knows the
+-- log, so this happens once per change. Follow-up quests inside the region are in the world already.
 function Route:Update(state)
     local old = self.worldCompleted or {}
     self.state = state
@@ -690,10 +893,27 @@ function Route:Update(state)
         end
     end
     local unknown = false
-    for qid in pairs(log) do
-        if not self.world.quests[qid] and not self.world.skipped[qid] then unknown = true end
+    for qid, entry in pairs(log) do
+        local quest = self.world.quests[qid]
+        if not quest and not self.world.skipped[qid] then unknown = true end
+        if not self.worldActive[qid] and (not quest or self:_rival(quest)) then self.rebuild = true end
+        if entry.failed and not self.failed[qid] then self.rebuild = true end
     end
+    local planned
+    for qid in pairs(self.worldActive) do                    -- given up: only a quest of the section's own order stays as it is
+        if not log[qid] and not (state.completed or {})[qid] then
+            planned = planned or self:_fromStart()
+            local quest = self.world.quests[qid]
+            if not planned[qid] or not quest or (quest.excl and #quest.excl > 0) then self.rebuild = true end
+        end
+    end
+    local blocked = self.blocked
     self:_setState()
+    for qid in pairs(blocked) do
+        if not self.blocked[qid] and not log[qid] and not (state.completed or {})[qid] then self.rebuild = true end
+    end
+    local pause = self.input.yield or function() end         -- the pieces between two simulations stay short as well
+    pause()
     local seq = self:_filter(self.seq)
     -- an improvement that was interrupted by this event: what it had found so far
     if self.better then
@@ -703,13 +923,17 @@ function Route:Update(state)
             and self.planner:Cost(order) <= self.planner:Cost(seq) - R.SWITCH_SAVING then seq = order end
     end
     local before = #seq
+    seq = self:_ordered(seq)
+    pause()
     seq = self:_repair(seq)
+    pause()
     local missing = {}
     for _, quest in ipairs(self:_missing(seq)) do
         if log[quest.id] then missing[#missing + 1] = quest end
     end
     seq = self:_insert(seq, missing)
     self.seq = seq
+    pause()
     self:_describe()
     return #seq ~= before or unknown
 end
@@ -726,8 +950,14 @@ function Route:Improve(passes)
     local planner = self.planner
     local before = planner:Cost(self.seq)
     self.better = nil
-    local better = planner:Improve(self.seq, passes or 1, nil, function(order) self.better = order end)
-    return self:_take(better, before)
+    local function whole(order)                             -- with the quests that wait for a place in the log
+        local out = {}
+        for _, tid in ipairs(order) do out[#out + 1] = tid end
+        for _, tid in ipairs(self.deferred) do out[#out + 1] = tid end
+        return out
+    end
+    local better = planner:Improve(self.shown, passes or 1, nil, function(order) self.better = whole(order) end)
+    return self:_take(whole(better), before)
 end
 
 -- Ends an improvement early: the best order so far, by the same rule. True when the order changed.
@@ -752,37 +982,160 @@ function Route:_take(better, before)
     return false
 end
 
--- A ship or zeppelin when the character is on the other continent than the first step: the transport with the
--- shortest way from the character to its departure plus from its arrival to that step. nil when on the same
--- continent or the position is unknown.
-function Route:_travelStep(steps)
-    local data, st = self.world.data, self.state
-    local here = dataZone(data, st.mapID)
-    local target
-    for _, step in ipairs(steps) do
-        if step.site then target = step.site; break end
-    end
-    if not (here and target and data.travel) then return nil end
-    local function continent(z) local rec = data.zones[z]; return rec and rec.c end
-    local from, to = continent(here), continent(target.zone)
-    if from == nil or to == nil or from == to then return nil end
-    local px, py = self.world:PosOnMap(st.mapID, st.x, st.y)
-    local places, best, bestDist = data.places, nil, nil
-    for _, t in ipairs(data.travel.transports or {}) do
-        for _, pair in ipairs({{t[4], t[5]}, {t[5], t[4]}}) do
-            local a, b = places[pair[1]], places[pair[2]]
-            if a and b and continent(a[1]) == from and continent(b[1]) == to then
-                local d = math.sqrt((b[4] - target.x) ^ 2 + (b[5] - target.y) ^ 2)
-                if px then d = d + math.sqrt((a[4] - px) ^ 2 + (a[5] - py) ^ 2) end
-                if not bestDist or d < bestDist then best, bestDist = {t, a, b}, d end
+-- The character stands where the order did not expect it: tasks near by come first, one after the other, as long as the
+-- whole way gets shorter. The order changes only for a saving of SWITCH_SAVING seconds. True when it changed.
+R.PULL_STEPS = 8             -- at most this many tasks
+R.PULL_TRIES = 6             -- the nearest tasks tried for each
+function Route:Reconsider()
+    local planner = self.planner
+    local seq = self.shown
+    if #seq < 2 then return false end
+    local start = planner:Cost(seq)
+    local cost, at = start, planner.playerSite
+    for front = 1, R.PULL_STEPS do
+        local near = {}
+        for i = front + 1, #seq do
+            local best
+            for _, s in ipairs(self.world.tasks[seq[i]].sites) do
+                local d = planner:_run(at, s)
+                if not best or d < best then best = d end
             end
+            if best then near[#near + 1] = {best, i} end
+        end
+        table.sort(near, function(a, b)
+            if a[1] ~= b[1] then return a[1] < b[1] end
+            return a[2] < b[2]
+        end)
+        local best
+        for n = 1, math.min(R.PULL_TRIES, #near) do
+            local order = self:_pulled(seq, front, near[n][2])
+            local c = planner:Cost(order, best and best.cost or cost)
+            if c < (best and best.cost or cost) - 0.5 then best = {cost = c, order = order} end
+        end
+        if best then seq, cost = best.order, best.cost end
+        local from, dist = at, nil                           -- the next ones near the place of this one
+        for _, s in ipairs(self.world.tasks[seq[front]].sites) do
+            local d = planner:_run(from, s)
+            if not dist or d < dist then at, dist = s, d end
         end
     end
-    if not best then return nil end
-    local t, a, b = best[1], best[2], best[3]
-    return {key = "travel:" .. self.section.key, kind = "R", before = {},
-        site = {zone = a[1], zx = a[2], zy = a[3], x = a[4], y = a[5], kind = "transport"},
-        transport = {kind = t[2], seconds = t[3], to = {zone = b[1], zx = b[2], zy = b[3], x = b[4], y = b[5]}}}
+    if cost > start - R.SWITCH_SAVING then return false end
+    local out = {}
+    for _, tid in ipairs(seq) do out[#out + 1] = tid end
+    for _, tid in ipairs(self.deferred) do out[#out + 1] = tid end
+    self.seq = out
+    self:_describe()
+    return true
+end
+
+-- The order with the task at place i, and what it needs, moved to the place `front`.
+function Route:_pulled(seq, front, i)
+    local before, first, rest = self.planner.before[seq[i]], {}, {}
+    for j = front, #seq do
+        if j == i or (j < i and before[seq[j]]) then first[#first + 1] = seq[j] else rest[#rest + 1] = seq[j] end
+    end
+    local out = {}
+    for j = 1, front - 1 do out[j] = seq[j] end
+    for _, tid in ipairs(first) do out[#out + 1] = tid end
+    for _, tid in ipairs(rest) do out[#out + 1] = tid end
+    return out
+end
+
+-- A quest log has logMax places. Where the order would accept a quest with a full log, a quest that needs no further accept
+-- is finished first (the cheapest of the next ones). When no quest of the path can free a place, the accepts and what
+-- depends on them wait (self.deferred, code "logFull"): nothing is given up for the player. Returns the order of the
+-- steps that are shown.
+R.FREE_TRIES = 5
+function Route:_fitLog(seq)
+    local tasks, planner = self.world.tasks, self.planner
+    self.deferred = {}
+    local open, i = self.logUsed, 1
+    while i <= #seq do
+        local task = tasks[seq[i]]
+        if task.kind == "T" then open = open - 1
+        elseif task.kind == "A" then
+            if open >= self.logMax then
+                local best, tries = nil, 0
+                for j = i + 1, #seq do
+                    if tasks[seq[j]].kind == "T" and tries < R.FREE_TRIES then
+                        local before, free = planner.before[seq[j]], true
+                        for k = i, j - 1 do
+                            if before[seq[k]] and tasks[seq[k]].kind == "A" then free = false; break end
+                        end
+                        if free then
+                            tries = tries + 1
+                            local order = self:_pulled(seq, i, j)
+                            local c = planner:Cost(order, best and best.cost)
+                            if not best or c < best.cost then best = {cost = c, order = order} end
+                        end
+                    end
+                end
+                if best then
+                    seq = best.order
+                    open = open - 1                         -- for the turn-in, which comes before any accept now
+                    while tasks[seq[i]].kind ~= "T" do i = i + 1 end
+                else
+                    local after, kept = planner.after[seq[i]], {}
+                    for j, tid in ipairs(seq) do
+                        if j == i or (j > i and after[tid]) then self.deferred[#self.deferred + 1] = tid
+                        else kept[#kept + 1] = tid end
+                    end
+                    seq = kept
+                    i = i - 1
+                end
+            else
+                open = open + 1
+            end
+        end
+        i = i + 1
+    end
+    return seq
+end
+
+-- How the way to the first step starts when not on foot (see the header), from the events before it.
+local function leadOf(step)
+    for _, ev in ipairs(step.before) do
+        if ev.e == "hearth" then return {kind = "H", to = ev.to} end
+        if ev.e == "travel" and ev.flight then
+            return {kind = "F", site = ev.flight[1], from = ev.flight[1], to = ev.flight[2]}
+        end
+        if ev.e == "travel" or ev.e == "grind" then return nil end
+    end
+    return nil
+end
+
+-- A ship or zeppelin on the way to the first step: a step of its own, the one the times count with (Planner.Crossing). The
+-- way to the departure is in its `before`, the way from the arrival stays with the first step. nil without one.
+function Route:_travelStep(steps)
+    local data, st, first = self.world.data, self.state, steps[1]
+    if not first then return nil end
+    local function make(cross, before, at)
+        local t, a, b = data.travel.transports[cross.transport], data.places[cross.depart], data.places[cross.arrive]
+        return {key = "travel:" .. self.section.key, kind = "R", before = before, at = at,
+            site = {zone = a[1], zx = a[2], zy = a[3], x = a[4], y = a[5], kind = "transport"},
+            transport = {kind = t[2], seconds = t[3], to = {zone = b[1], zx = b[2], zy = b[3], x = b[4], y = b[5]}}}
+    end
+    for i, ev in ipairs(first.before) do
+        local cross = ev.e == "travel" and ev.cross
+        if cross and cross.transport then
+            local before, rest = {}, {}
+            for j = 1, i - 1 do before[j] = first.before[j] end
+            if cross.leg > 1.0 then before[i] = {e = "travel", t = ev.t, secs = cross.leg, from = ev.from, flight = cross.flight} end
+            if (cross.onward or 0) > 1.0 then
+                rest[1] = {e = "travel", t = ev.t + cross.secs, secs = cross.onward, to = ev.to, flight = cross.onwardFlight}
+            end
+            for j = i + 1, #first.before do rest[#rest + 1] = first.before[j] end
+            first.before = rest
+            return make(cross, before, ev.t + cross.secs)
+        end
+    end
+    -- the position is unknown, the map is not: the simulation does not know that the character is on the other continent
+    local here, target = dataZone(data, st.mapID), first.site
+    if self.world:PosOnMap(st.mapID, st.x, st.y) or not (here and target and data.travel) then return nil end
+    local from, to = self.world:Continent(here), self.world:Continent(target.zone)
+    if from == nil or to == nil or from == to then return nil end
+    local cross = NS.Planner.Crossing(data, {nodes = st.nodes}, from, to, target.x, target.y)
+    return cross.transport and make(cross, {}) or nil
 end
 
 -- Kills that come before the next step because its level is missing: a step of its own with the place, so window, arrow
@@ -791,7 +1144,7 @@ R.GRIND_STEP_SECS = 90
 function Route:_grindStep(steps)
     local first = steps[1]
     for i, ev in ipairs(first and first.before or {}) do
-        if ev.e == "grind" and not ev.gap and ev.mob and (ev.secs or 0) >= R.GRIND_STEP_SECS then
+        if ev.e == "grind" and not ev.gap and ev.mob and (ev.secs or 0) + (ev.way or 0) >= R.GRIND_STEP_SECS then
             local site, key = self.world.sites[ev.site], "grind:" .. ev.to
             local npc = tonumber(string.match(ev.mob, "^n(%d+)$"))
             if not site or not npc or (self.input.skipSteps or {})[key] then return nil end
@@ -860,15 +1213,18 @@ function Route:_oneRun(seq)
 end
 
 function Route:_describe()
-    self.seq = self:_oneRun(self.seq)
     local world, planner = self.world, self.planner
+    self.shown = self:_fitLog(self:_oneRun(self.seq))
+    self.seq = {}
+    for _, tid in ipairs(self.shown) do self.seq[#self.seq + 1] = tid end
+    for _, tid in ipairs(self.deferred) do self.seq[#self.seq + 1] = tid end
     local tasks, sites = world.tasks, world.sites
     local trace, chosen = {}, {}
-    local secs, level = planner:Simulate(self.seq, nil, trace, chosen)
+    local secs, level = planner:Simulate(self.shown, nil, trace, chosen)
     self.seconds, self.endLevel = secs, level
     local log = self.state.log or {}
     local steps, byTask = {}, {}
-    for i, tid in ipairs(self.seq) do
+    for i, tid in ipairs(self.shown) do
         local task = tasks[tid]
         local step = {key = keyOf(task), kind = task.kind, quest = task.quest.id, obj = task.obj, unit = task.unit,
             task = task, site = chosen[tid] and sites[chosen[tid]] or nil, before = {}}
@@ -899,20 +1255,23 @@ function Route:_describe()
     if grind then table.insert(steps, 1, grind) end
     local travel = self:_travelStep(steps)
     if travel and not (self.input.skipSteps or {})[travel.key] then table.insert(steps, 1, travel) end
+    if steps[1] then steps[1].lead = leadOf(steps[1]) end
     self.steps = steps
 
     -- not in the path
     local inPath = {}
-    for _, tid in ipairs(self.seq) do inPath[tasks[tid].quest.id] = true end
-    local off = {}
+    for _, tid in ipairs(self.shown) do inPath[tasks[tid].quest.id] = true end
+    local off, deferred = {}, {}
+    for _, tid in ipairs(self.deferred) do deferred[tasks[tid].quest.id] = true end
     local skipQ = self.input.skipQuests or {}
     for _, qid in ipairs(world.questIds) do
         if not inPath[qid] then
             if skipQ[qid] then off[#off + 1] = {quest = qid, code = "skipped"}
             elseif self.nextRun and self.nextRun[qid] then off[#off + 1] = {quest = qid, code = "nextRun"}
+            elseif deferred[qid] then off[#off + 1] = {quest = qid, code = "logFull"}
             elseif log[qid] then
                 if log[qid].failed then off[#off + 1] = {quest = qid, code = "failed"} end
-            elseif self.blocked[qid] then off[#off + 1] = {quest = qid, code = "needs", arg = self.blocked[qid]}
+            elseif self.blocked[qid] then off[#off + 1] = {quest = qid, code = self.blocked[qid].code, arg = self.blocked[qid].root}
             elseif self.slow[qid] then off[#off + 1] = {quest = qid, code = "slow"} end
         end
     end
@@ -922,11 +1281,19 @@ function Route:_describe()
         local task = qid and not skipQ[qid] and world:FindTask(qid, kind, obj)
         if task and not self.done[task.id] then left[#left + 1] = {quest = qid, code = "skipStep", key = key, task = task} end
     end
+    for qid, key in pairs(self.waiting) do
+        if not skipQ[qid] and not self.blocked[qid] then
+            left[#left + 1] = {quest = qid, code = "waitStep", key = key, arg = key, task = world.quests[qid].turnin}
+        end
+    end
     for key in pairs(self.input.skipSteps or {}) do
         local to = tonumber(string.match(key, "^grind:(%d+)$"))
         if to and to > (self.state.level or 1) then left[#left + 1] = {code = "skipGrind", key = key, arg = to} end
     end
-    table.sort(left, function(a, b) return a.key < b.key end)
+    table.sort(left, function(a, b)
+        if a.key ~= b.key then return a.key < b.key end
+        return a.code < b.code                               -- "skipStep" before "waitStep"
+    end)
     for _, entry in ipairs(left) do off[#off + 1] = entry end
     local struck = {}
     for qid in pairs(world.skipCode) do struck[#struck + 1] = qid end

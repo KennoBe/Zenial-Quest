@@ -8,8 +8,9 @@ local addonName, NS = ...
 -- Q.Steps(), Q.Current(), Q.OffPath()
 -- Q.Option(key) / Q.SetOption(key, value)   goal ("schnell" | "komplett"), dungeons, elite, classQuests
 -- Q.SkipNow()     leaves out what comes first: only the flight, hearthstone or ship when the way starts with one, else the step
--- Q.SkipWay(step) leaves out the way to the first step (its lead, or the ship as a step of its own); the quest and the order
---                 stay, the path leads to the step on foot until it is done
+-- Q.SkipWay(step, ship) leaves out the way to the first step: its lead, else the ship as a step of its own; ship = true: the
+--                 ship, also when a flight leads to it. The quest and the order stay, the path leads to the step on foot
+--                 until it is done
 -- Q.SkipQuest(qid), Q.SkipStep(key), Q.Unskip(qid or key), Q.ResetSkips(), Q.IsSkipped(qid, step key or way key)
 -- Q.Goals(qid)    the objectives of any quest, in the log or not (see there)
 -- Q.OnChange(fn)  fn(reason) after every change of the path or the state ("plan", "update", "improve", "status")
@@ -231,8 +232,9 @@ local function updateJob()
     if not Q.route then return planJob() end
     local state, p = readState(turnedIn)
     -- another start path or zone block fits now (level up, the block is done, another zone): plan anew
+    local closed = closedQuests(state, p)
     local section = NS.Route.FindSection({faction = p.faction, race = p.race, class = questClass(p),
-        goal = Q.db.settings.goal, state = state, current = Q.route.section and Q.route.section.key, pinned = Q.char.pinnedSection, closed = closedQuests(state, p),
+        goal = Q.db.settings.goal, state = state, current = Q.route.section and Q.route.section.key, pinned = Q.char.pinnedSection, closed = closed,
         leaveStart = leftStart()}) or (Q.route.section and Q.route.section.last and Q.route.section) or nil
     -- after an empty plan "no section" is no news: only another section or a step (a quest in the log) is
     if not (Q.emptyPlan and not section)
@@ -248,6 +250,11 @@ local function updateJob()
     elseif reconsider and Q.route:Reconsider() then
         Q.char.order = Q.route:Keys()
         notify("improve")
+    end
+    -- a new level on the start path: whether a zone block is better now, as a new plan would ask
+    if not Q.route.rebuild and Q.route.section.kind == "start" then
+        askLeaveStart(state, p, closed)
+        if leftStart() then return planJob() end
     end
 end
 
@@ -400,9 +407,9 @@ end
 
 function Q.SkipQuest(qid) Q.char.skipQuests[qid] = true; undo[#undo + 1] = qid; want("plan") end
 -- The way to the first step. No new plan: the order stays, only the way is shown anew.
-function Q.SkipWay(step)
+function Q.SkipWay(step, ship)
     if not Q.route or (step and step ~= Q.route.steps[1]) then return false end
-    local key, entry = Q.route:LeaveWay()
+    local key, entry = Q.route:LeaveWay(ship)
     if not key then return false end
     Q.char.skipWays[key] = entry
     undo[#undo + 1] = key
@@ -417,7 +424,7 @@ end
 function Q.SkipStep(key)
     if string.find(key, "^travel:") then                -- a ship is a way, not a step of a quest
         local step = Q.Current()
-        if step and step.key == key then Q.SkipWay(step) end
+        if step and step.key == key then Q.SkipWay(step, true) end
         return
     end
     local qid, kind = NS.Route.ParseKey(key)

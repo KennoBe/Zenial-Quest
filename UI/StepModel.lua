@@ -321,12 +321,13 @@ local function noteRow(glyph, colour, text, tone)
     return {kind = "line", note = true, glyph = glyph, colour = colour, text = text, tone = tone or "textSoft", rank = 2}
 end
 
--- Notes: a full quest log, what to do on the way before the step, a group quest and who has it too.
+-- Notes: a full quest log, a level the quest asks for (its kills are left out), what to do on the way before the step, a group quest and who has it too.
 local function collectNotes(step, now, out)
     local route = Q.route
     if step.kind == "A" and not now.way and route and route.logUsed and route.logMax and route.logUsed >= route.logMax then
         out[#out + 1] = noteRow("warning", "warning", string.format(L.logFull, route.logUsed, route.logMax))
     end
+    if step.missing then out[#out + 1] = noteRow("warning", "warning", string.format(L.missingLevel, step.missing)) end
     for _, ev in ipairs(step.before or {}) do
         local text = Tx.EventText(ev)
         if text and not (now.way and (ev.e == "travel" or ev.e == "hearth")) then      -- the card itself shows the way then

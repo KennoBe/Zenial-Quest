@@ -26,8 +26,9 @@ local _, NS = ...
 -- done at a real place (opts.grindSites, World:GrindSites) with the way there and on from it. SetState also takes
 -- logUsed and logMax (places of the quest log). Without opts.game everything is as in the prototype (offline tools).
 -- planner:SetView({foot = true, noKills = {[level] = true}}) changes the simulations until SetView(nil): the first way from
--- where the character stands goes on foot (a ship stays a ship), the kills for these levels are left out. The Route shows
--- the steps with it and orders them without it, so leaving out a flight or kills does not change the order.
+-- where the character stands goes on foot (a ship stays a ship), the kills for these levels are left out: the character
+-- keeps the level he has, and a quest he cannot accept with it yet leaves the event "missing" (level = what it asks for).
+-- The Route shows the steps with it and orders them without it, so leaving out a flight or kills does not change the order.
 --
 -- Time slices: the addon may compute only a few milliseconds per frame. opts.yield (optional) is called after every
 -- opts.yieldEvery-th simulation (default 1) and inside the neighbour search of New; the addon calls coroutine.yield()
@@ -246,13 +247,18 @@ function P.New(world, opts)
     self.xpNeed = world.xpForLevel
     self.startPos = world.startSite
     self:_neighbours()
-    -- everything that has to come before or after a task, direct or through other tasks
+    self:Relinked()
+    return self
+end
+
+-- Everything that has to come before or after a task, direct or through other tasks. Again when the links of the world
+-- have changed (World:Satisfy).
+function Planner:Relinked()
     self.before, self.after = {}, {}
     for i = 1, #self.tasks do
         self.before[i] = self:_closure(i, "preds")
         self.after[i] = self:_closure(i, "succs")
     end
-    return self
 end
 
 -- Calls opts.yield after every yieldEvery-th unit of work.
@@ -805,7 +811,7 @@ function Planner:Simulate(seq, limit, trace, chosen, wantState)
                 site = sites[siteIdx]
                 if game then                                -- a missing level: the kills on the way, at the best place
                     local need = self:NeedLevel(task, site)
-                    if noKills and level < need and noKills[need] then level, xp = need, 0.0 end
+                    if noKills and noKills[need] then need = min(need, level) end
                     local spot = level < need and self:_grindSpot(pos, siteIdx, mask, level, xp, need)
                     if spot then
                         go(spot.site, spot.tr, spot.how)
@@ -837,7 +843,12 @@ function Planner:Simulate(seq, limit, trace, chosen, wantState)
 
             -- level gate (soft): grind up to what the step needs
             local need = self:NeedLevel(task, site)
-            if noKills and level < need and noKills[need] then level, xp = need, 0.0 end
+            if noKills and level < need and noKills[need] then      -- left out: the level stays what it is
+                need = level
+                if trace and kind == "A" and level < quest.req then
+                    trace[#trace + 1] = {e = "missing", t = t, task = task, level = quest.req}
+                end
+            end
             local spot = game and siteIdx == 0 and level < need and self:_grindSpot(pos, pos, mask, level, xp, need)
             if spot then                                    -- a step without a place of its own
                 go(spot.site, spot.tr, spot.how)

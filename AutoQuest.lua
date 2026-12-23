@@ -54,6 +54,12 @@ local function once(step, questID)
     return true
 end
 
+-- Whether the quest log has a place for one more. Asked before once(): a refused quest gets its try when a place is free.
+local function hasRoom()
+    local _, used = NS.Adapter.Log()
+    return used < (NS.Adapter.LogMax() or NS.Route.LOG_MAX)
+end
+
 local function noGold() return (tonumber(call(_G.GetQuestMoneyToGet)) or 0) == 0 end
 
 local function gossip()
@@ -67,7 +73,7 @@ local function gossip()
             end
         end
     end
-    if wantAccept() then
+    if wantAccept() and hasRoom() then
         local take = pathQuests("A")
         for _, quest in ipairs(call(api.GetAvailableQuests) or {}) do
             if take[quest.questID] and once("offer", quest.questID) then
@@ -88,7 +94,7 @@ local function greeting()
             end
         end
     end
-    if wantAccept() then
+    if wantAccept() and hasRoom() then
         local take = pathQuests("A")
         for index = 1, tonumber(call(_G.GetNumAvailableQuests)) or 0 do
             local questID = select(5, call(_G.GetAvailableQuestInfo, index))
@@ -114,7 +120,7 @@ function AutoQuest.OnEvent(event, questID)
     local id = call(_G.GetQuestID)
     if not id then return end
     if event == "QUEST_DETAIL" then
-        if wantAccept() and pathQuests("A")[id] and once("accept", id) then call(_G.AcceptQuest) end
+        if wantAccept() and pathQuests("A")[id] and hasRoom() and once("accept", id) then call(_G.AcceptQuest) end
     elseif event == "QUEST_PROGRESS" then
         if wantTurnIn() and pathQuests("T")[id] and call(_G.IsQuestCompletable) == true and noGold()
             and once("progress", id) then call(_G.CompleteQuest) end

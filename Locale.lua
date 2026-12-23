@@ -125,6 +125,7 @@ NS.Labels = {
     noPlace = tr("Ort unbekannt", "Place unknown"),
     groupQuest = tr("Gruppenquest", "Group quest"),
     dungeonQuest = tr("Dungeon-Quest", "Dungeon quest"),
+    missingLevel = tr("Quest erst ab Stufe %d annehmbar", "Quest needs level %d"),
     logFull = tr("Questlog voll (%d/%d): erst abgeben oder abbrechen", "Quest log full (%d/%d): turn in or abandon first"),
     -- the groups of the step window
     near = tr("In der Nähe", "Nearby"),

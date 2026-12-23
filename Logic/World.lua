@@ -1040,6 +1040,26 @@ function World:Relink(avoid)
     end
 end
 
+-- Quests turned in since the world was built: "one of these quests" with one of them done asks for nothing any more, as in
+-- a new world. avoid as for Relink. True when the links changed: a planner on the world then needs Planner:Relinked.
+function World:Satisfy(completed, avoid)
+    local changed = false
+    for _, qid in ipairs(self.questIds) do
+        local quest = self.quests[qid]
+        local list = quest.pre_single or {}
+        if #list > 1 then                                    -- with a single one the link goes with its turn-in
+            for _, p in ipairs(list) do
+                if completed[p] then quest.pre_single = {}; changed = true; break end
+            end
+        end
+    end
+    if not changed then return false end
+    for _, task in ipairs(self.tasks) do task.preds, task.succs = {}, {} end
+    self:_link()
+    self:Relink(avoid)
+    return true
+end
+
 -- The task of a quest by its stable key: kind "A" (accept), "T" (turn-in) or "O" with the objective index (1-based).
 function World:FindTask(questId, kind, obj)
     local quest = self.quests[questId]

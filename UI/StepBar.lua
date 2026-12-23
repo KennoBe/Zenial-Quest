@@ -171,7 +171,7 @@ end
 local function isTransport(entry) return entry.way == true or entry.step.kind == "R" end
 function UI.SkipLabel(entry) return isTransport(entry) and L.skipWay or L.skipStep end
 function UI.SkipEntry(entry)
-    if isTransport(entry) then Q.SkipWay(entry.step) else Q.SkipStep(entry.step.key) end
+    if isTransport(entry) then Q.SkipWay(entry.step, not entry.way) else Q.SkipStep(entry.step.key) end
 end
 
 -- Right click: waypoint, leave out what the row stands for or its quest, take the last one back; partners: invite, whisper,

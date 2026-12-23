@@ -27,8 +27,12 @@ local _, NS = ...
 -- world.skipCode[qid] = {code, other quest id or level} for the interface: "level", "dungeon", "elite", "prereq",
 -- "parent", "excl", "outside", "objective".
 -- Yields are keyed by the source key of the data ("n123"); site.comp is an array of {key, kind, id, count}.
--- For the interface: task.target = {"n" | "o" | "i", id} (what an objective or an item start is about) and
--- site.who = {"n" | "o", id} (the NPC or object of an accept or turn-in site).
+-- For the interface: task.target = {"n" | "o" | "i", id} (what an objective or an item start is about),
+-- site.who = {"n" | "o", id} (the NPC or object of an accept or turn-in site) and, for objectives:
+--   task.act      what the player does: "kill" | "collect" | "useitem" (task.useItem = item id) | "use" (object) | "talk" |
+--                 "explore". From the data (W.Act), never from a text of the game.
+--   task.chance   {[source key] = {value 0..1, "known" | "estimated"}} of a collect step or an item start. A source without
+--                 an entry has no known chance; what the planner assumes for it is only in task.yields.
 -- Values the data lacks are estimated and listed in world.assumptions (xp, count, yield, talk: {{quest id, text}}).
 local W = {}
 NS.World = W
@@ -62,6 +66,8 @@ W.SEASONAL_SORT = -22         -- quest sort "seasonal": never part of a path
 W.MAX_CREATURE_LEVEL = 63     -- the data set holds 9999 for "??": above this a creature or place level is unknown
 W.LEVEL_SPAN_MAX = 8          -- a creature level span wider than this is replaced by its lower level
 W.LOG_LEVEL_ABOVE = 2         -- a quest in the log may lie this many levels above maxQuestLevel (higher ones come later)
+W.LEAST_YIELD = 0.01          -- the planner never counts with less per kill: such a source is no plan, and a day of kills would
+                              -- only spoil the levels of the steps after it (task.chance keeps the real value)
 -- Kinds that never become part of a path.
 W.IGNORED_KINDS = {pvp = true, raid = true, ["repeat"] = true, skill = true, rep = true, spell = true}
 
@@ -125,6 +131,28 @@ local function ols(xs, ys)
     end
     local b = den ~= 0 and num / den or 0
     return my - b * mx, b
+end
+
+-- What the player does for an objective of the data set, and the item to use for it. The pipeline decides (field `a`, `u`
+-- = item; see ZenialQuestData/pipeline/quests.py _act); without the field the type says it. nil: reputation or a spell.
+local ACT_OF_TYPE = {kill = "kill", use = "use", object = "use", item = "collect", explore = "explore", hint = "explore"}
+function W.Act(o) return o.a or ACT_OF_TYPE[o.t], o.u end
+
+-- Creature, object or item an objective is about: {"n" | "o" | "i", id}, or nil (a place, a hidden creature that only counts,
+-- reputation, a spell).
+local KIND_OF_TYPE = {kill = "n", use = "n", object = "o", item = "i"}
+function W.Target(o)
+    local kind = KIND_OF_TYPE[o.t]
+    return kind and o.id and not o.m and o.a ~= "explore" and {kind, o.id} or nil
+end
+
+-- How many an objective asks for: the data, what a log of the account showed, 1 for a place or somebody to speak to; nil when
+-- nobody knows it (the planner then assumes one, World:_assumedCount).
+function W.Count(o, learned)
+    if (o.c or 0) > 0 then return o.c end
+    if type(learned) == "number" and learned > 0 then return learned end
+    local act = W.Act(o)
+    return (act == "talk" or act == "explore") and 1 or nil
 end
 
 local World = {}
@@ -700,6 +728,7 @@ function World:_makeQuest(qid, rec, children)
                     acc.target = {"i", ent[2]}
                     acc.text = "Gegenstand finden: " .. self:ItemName(ent[2])
                     acc.yields = self:_yields(ent[4] or {}, ids, nil)
+                    acc.chance = self:_chances(ent[4], ent[5])
                     break
                 end
             end
@@ -765,7 +794,7 @@ function World:_yields(given, siteIds, unit)
     given = given or {}
     for i = 1, #given, 2 do
         local v = given[i + 1]
-        if v ~= nil and v > 0 then out[given[i]] = v end
+        if v ~= nil and v > 0 then out[given[i]] = math.max(v, W.LEAST_YIELD) end
     end
     local keys = {}
     for _, sid in ipairs(siteIds) do
@@ -783,6 +812,21 @@ function World:_yields(given, siteIds, unit)
         end
     end
     return out, missing
+end
+
+-- What the data says about the chance of each source ({source, yield, ...}; estimated: the yields are a guess; exact: the
+-- same list with the chances that differ from the yield because several items come at once). A friendly NPC ("v...") hands
+-- the item over: no chance.
+function World:_chances(given, estimated, exact)
+    local out = {}
+    for i = 1, #(given or {}), 2 do
+        local key, v = given[i], given[i + 1]
+        if v > 0 and string.sub(key, 1, 1) ~= "v" then out[key] = {math.min(1, v), estimated and "estimated" or "known"} end
+    end
+    for i = 1, #(exact or {}), 2 do
+        if out[exact[i]] then out[exact[i]][1] = exact[i + 1] end
+    end
+    return out
 end
 
 -- Count assumed for an objective whose count the data set lacks (see W.ASSUMED_COUNT). `places` are ALL places of the
@@ -804,21 +848,14 @@ function World:_assumedCount(unit, places)
     return W.ASSUMED_COUNT
 end
 
--- Adds the objective to the quest. Returns the task, or nil and a skip reason.
--- A "kill" of an NPC friendly to the character's faction ("H", "A" or both, "AH") without a count: speak to him.
-function World:_talks(o)
-    if o.t ~= "kill" or truthy(o.c) then return false end
-    local npc = self.npcs[o.id]
-    return npc ~= nil and npc.f ~= nil and string.find(npc.f, self.data.faction or "H", 1, true) ~= nil
-end
-
 -- Level the character needs for the creatures of a quest (0 = none or unknown): of every objective its weakest place in
 -- reach, of those the highest. A quest of level 48 with creatures of level 55 belongs in a later part of the path.
 W.MOB_ABOVE = 2              -- as Planner MAX_MOB_ABOVE
 function World:_creatureLevel(rec)
     local need = 0
     for _, o in ipairs(rec.o or {}) do
-        if (o.t == "kill" or o.t == "item") and not self:_talks(o) then
+        local act = W.Act(o)
+        if act == "kill" or act == "collect" then
             local weakest
             for _, pidx in ipairs(o.p or {}) do
                 local p = self.places[pidx]
@@ -834,18 +871,19 @@ function World:_creatureLevel(rec)
     return need
 end
 
+-- Adds the objective to the quest. Returns the task, or nil and a skip reason. task.unit is what the planner counts with:
+-- "kill" (a fight each), "use" and "object" (a click each), "item" (by the yields), "explore".
 function World:_objective(quest, o)
     local typ = o.t
     local ident = o.id                                               -- the id number (kind follows from the type)
-    local talk = false
+    local act, useItem = W.Act(o)
     local unit, text
     if typ == "rep" then
         return nil, "Ziel braucht Ruf (nicht planbar)", "objective"
     elseif typ == "hint" or typ == "explore" then
         unit, text = "explore", or2(o.x, "Ort aufsuchen")
     elseif typ == "kill" or typ == "use" then
-        unit, text = typ, self:NpcName(ident)
-        if self:_talks(o) then unit, talk = "use", true end
+        unit, text = act == "kill" and "kill" or (act == "explore" and "explore" or "use"), self:NpcName(ident)
     elseif typ == "object" then
         unit, text = "object", self:ObjectName(ident)
     elseif typ == "item" then
@@ -864,10 +902,8 @@ function World:_objective(quest, o)
     end
     if #inside == 0 then return nil, string.format("führt aus dem Gebiet (%s)", tostring(text)), "outside" end
     local t = newTask("O", quest)
-    t.unit, t.text = unit, text
-    if ident and unit ~= "explore" then                              -- what the interface names: creature, object, item
-        t.target = {(typ == "object") and "o" or ((typ == "item") and "i" or "n"), ident}
-    end
+    t.unit, t.text, t.act, t.useItem = unit, text, act, useItem
+    t.target = W.Target(o)                                           -- what the interface names: creature, object, item
     if unit == "explore" then
         t.need = 1.0
         for i = 1, math.min(3, #inside) do t.sites[i] = self:_areaSite(inside[i], text, quest.level) end
@@ -879,14 +915,13 @@ function World:_objective(quest, o)
         for i, p in ipairs(inside) do t.sites[i] = self:_areaSite(p, text, quest.level) end
         local missing
         t.yields, missing = self:_yields(o.y, t.sites, unit)
-        local learned = self.counts[quest.id .. ":" .. (#quest.objs + 1)]      -- what the log of the account showed
-        if truthy(o.c) then
-            t.need = math.max(1, o.c)
-        elseif talk then
-            t.need = 1.0
-            quest.notes[#quest.notes + 1] = {"talk", text .. ": freundlicher NPC ohne Stückzahl, als Ansprechen (1×) gewertet"}
-        elseif type(learned) == "number" and learned > 0 then
-            t.need = learned
+        if act == "collect" then t.chance = self:_chances(o.y, o.ye, o.ch) end
+        local count = W.Count(o, self.counts[quest.id .. ":" .. (#quest.objs + 1)])      -- also what the log of the account showed
+        if count then
+            t.need = count
+            if act == "talk" and not truthy(o.c) then
+                quest.notes[#quest.notes + 1] = {"talk", text .. ": ohne Stückzahl, als Ansprechen (1×) gewertet"}
+            end
         else
             t.need = self:_assumedCount(unit, places)
             quest.notes[#quest.notes + 1] = {"count", string.format("%s: Stückzahl %d angenommen", text, t.need)}

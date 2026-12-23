@@ -7,7 +7,11 @@ local addonName, NS = ...
 -- Q.route         the Route (Logic/Route.lua) once planned: route.steps, route.offPath, route.seconds
 -- Q.Steps(), Q.Current(), Q.OffPath()
 -- Q.Option(key) / Q.SetOption(key, value)   goal ("schnell" | "komplett"), dungeons, elite, classQuests
--- Q.SkipQuest(qid), Q.SkipStep(key), Q.Unskip(qid or key), Q.ResetSkips(), Q.IsSkipped(qid or key)
+-- Q.SkipNow()     leaves out what comes first: only the flight, hearthstone or ship when the way starts with one, else the step
+-- Q.SkipWay(step) leaves out the way to the first step (its lead, or the ship as a step of its own); the quest and the order
+--                 stay, the path leads to the step on foot until it is done
+-- Q.SkipQuest(qid), Q.SkipStep(key), Q.Unskip(qid or key), Q.ResetSkips(), Q.IsSkipped(qid, step key or way key)
+-- Q.Goals(qid)    the objectives of any quest, in the log or not (see there)
 -- Q.OnChange(fn)  fn(reason) after every change of the path or the state ("plan", "update", "improve", "status")
 -- Background work runs in a coroutine with at most SLICE_MS per frame; improving waits outside combat.
 local Q = {}
@@ -51,6 +55,10 @@ local function initDB()
     db.chars[key] = char
     char.skipQuests = type(char.skipQuests) == "table" and char.skipQuests or {}
     char.skipSteps = type(char.skipSteps) == "table" and char.skipSteps or {}
+    for key in pairs(char.skipSteps) do                 -- before 0.4.0 a left-out ship was a step and never came back
+        if type(key) == "string" and string.find(key, "^travel:") then char.skipSteps[key] = nil end
+    end
+    char.skipWays = type(char.skipWays) == "table" and char.skipWays or {}
     char.nodes = type(char.nodes) == "table" and char.nodes or {}
     Q.db, Q.char = db, char
 end
@@ -75,7 +83,8 @@ local function readState(extraCompleted)
     -- the hearthstone counts only when the character has it and the inn it is bound to is known
     local hearthIn = Q.char.bind and A.HearthIn() or nil
     return {level = p.level, xp = p.xp, mapID = mapID, x = x, y = y, completed = completed, log = log,
-        logUsed = used, logMax = A.LogMax(), nodes = Q.char.nodes, bind = hearthIn and Q.char.bind or nil, hearthIn = hearthIn}, p
+        logUsed = used, logMax = A.LogMax(), nodes = Q.char.nodes, bind = hearthIn and Q.char.bind or nil, hearthIn = hearthIn,
+        inside = A.Instance() == "party"}, p
 end
 
 -- How many an objective asks for, where the data set does not say it: the log tells it, and the next plan of any
@@ -141,10 +150,10 @@ local function askLeaveStart(state, p, closed)
         skipSteps = Q.char.skipSteps, counts = Q.db.counts, closed = closed, yield = slice}) or nil
 end
 
-local function planSection(state, p, data, closed)
+local function planSection(state, p, data, closed, last)
     local s = Q.db.settings
-    askLeaveStart(state, p, closed)
-    local section = NS.Route.FindSection({faction = p.faction, race = p.race, class = questClass(p), goal = s.goal, state = state,
+    if not last then askLeaveStart(state, p, closed) end
+    local section = last or NS.Route.FindSection({faction = p.faction, race = p.race, class = questClass(p), goal = s.goal, state = state,
         current = Q.char.section, pinned = Q.char.pinnedSection, closed = closed, leaveStart = leftStart()})
     if section and Q.char.pinnedSection and section.key ~= Q.char.pinnedSection then
         Q.char.pinnedSection = nil                  -- the chosen block is done or no longer fits the level
@@ -155,7 +164,7 @@ local function planSection(state, p, data, closed)
     local tag = orderTag(data, section)
     local route = NS.Route.New({faction = p.faction, race = p.race, class = p.class, goal = s.goal, section = section,
         dungeons = s.dungeons, elite = s.elite, classQuests = s.classQuests,
-        skipQuests = Q.char.skipQuests, skipSteps = Q.char.skipSteps,
+        skipQuests = Q.char.skipQuests, skipSteps = Q.char.skipSteps, skipWays = Q.char.skipWays,
         counts = Q.db.counts,
         order = Q.char.orderTag == tag and Q.char.order or nil, yield = slice, state = state})
     route:Plan()
@@ -196,6 +205,10 @@ local function planJob()
             end
         end
     end
+    if not route then                               -- nothing open anywhere: the last block, with an empty path
+        local last = NS.Route.LastSection({faction = p.faction, race = p.race, goal = Q.db.settings.goal})
+        if last then route, tag = planSection(state, p, data, nil, last) end
+    end
     if not route then
         Q.route = nil
         setStatus(NS.Route.FindStart(p.faction, p.race) and "toohigh" or "nostart")
@@ -220,7 +233,7 @@ local function updateJob()
     -- another start path or zone block fits now (level up, the block is done, another zone): plan anew
     local section = NS.Route.FindSection({faction = p.faction, race = p.race, class = questClass(p),
         goal = Q.db.settings.goal, state = state, current = Q.route.section and Q.route.section.key, pinned = Q.char.pinnedSection, closed = closedQuests(state, p),
-        leaveStart = leftStart()})
+        leaveStart = leftStart()}) or (Q.route.section and Q.route.section.last and Q.route.section) or nil
     -- after an empty plan "no section" is no news: only another section or a step (a quest in the log) is
     if not (Q.emptyPlan and not section)
         and (not section or not Q.route.section or section.key ~= Q.route.section.key) then return planJob() end
@@ -304,6 +317,42 @@ function Q.Data()
     return p.faction and NS.Data and NS.Data[p.faction] or nil
 end
 
+-- The objectives of a quest, from the log when it is there, else from the data set: a list of
+--   {index, act, target = {"n" | "o" | "i", id}, useItem, done, need, finished, accepted}
+-- index     place in the list (the step key of it is "<qid>O<index>")
+-- act       "kill" | "collect" | "useitem" (useItem = item id) | "use" | "talk" | "explore"; nil when nothing says it
+--           (reputation, a spell, an objective only the log knows)
+-- done      0 for a quest that is not accepted; need is nil when no source knows the number
+-- Empty list: a quest without objectives (accept and turn in), or one nobody knows.
+local LOG_ACT = {item = "collect", object = "use", event = "explore"}
+function Q.Goals(qid)
+    local data = Q.Data()
+    local rec = data and data.quests[qid]
+    local accepted, list, out = A.InLog(qid), rec and rec.o or {}, {}
+    local log = accepted and A.QuestObjectives(qid) or {}
+    -- the game's list and that of the data belong together when they are equally long (as Route objectiveMap)
+    local same = #list > 0 and #log == #list
+    if #log > 0 and not same then
+        for i, o in ipairs(log) do
+            out[i] = {index = o.index or i, act = LOG_ACT[o.type], done = o.done, need = o.need > 0 and o.need or nil,
+                finished = o.finished, accepted = true}
+        end
+        return out
+    end
+    for i, o in ipairs(list) do
+        local act, useItem = NS.World.Act(o)
+        local goal = {index = i, act = act, target = NS.World.Target(o), useItem = useItem, done = 0,
+            need = NS.World.Count(o, Q.db.counts[qid .. ":" .. i]), finished = false, accepted = accepted}
+        local now = same and log[i]
+        if now then
+            goal.done, goal.finished = now.done, now.finished
+            if now.need > 0 then goal.need = now.need end
+        end
+        out[i] = goal
+    end
+    return out
+end
+
 -- ------------------------------------------------------------------ changes by the player
 function Q.SetOption(key, value)
     if DEFAULTS[key] == nil or Q.db.settings[key] == value then return end
@@ -313,7 +362,7 @@ end
 
 function Q.IsSkipped(what)
     if type(what) == "number" then return Q.char.skipQuests[what] == true end
-    return Q.char.skipSteps[what] == true
+    return Q.char.skipSteps[what] == true or Q.char.skipWays[what] ~= nil
 end
 
 -- Zone blocks to choose from in the step window, and the choice (nil = automatic).
@@ -350,7 +399,27 @@ function Q.UndoSkip()
 end
 
 function Q.SkipQuest(qid) Q.char.skipQuests[qid] = true; undo[#undo + 1] = qid; want("plan") end
+-- The way to the first step. No new plan: the order stays, only the way is shown anew.
+function Q.SkipWay(step)
+    if not Q.route or (step and step ~= Q.route.steps[1]) then return false end
+    local key, entry = Q.route:LeaveWay()
+    if not key then return false end
+    Q.char.skipWays[key] = entry
+    undo[#undo + 1] = key
+    want("update")
+    return true
+end
+function Q.SkipNow()
+    local step = Q.Current()
+    if not step then return end
+    if not Q.SkipWay(step) and step.kind ~= "R" then Q.SkipStep(step.key) end
+end
 function Q.SkipStep(key)
+    if string.find(key, "^travel:") then                -- a ship is a way, not a step of a quest
+        local step = Q.Current()
+        if step and step.key == key then Q.SkipWay(step) end
+        return
+    end
     local qid, kind = NS.Route.ParseKey(key)
     if kind == "A" or kind == "T" then return Q.SkipQuest(qid) end   -- without accept or turn-in the quest is gone
     Q.char.skipSteps[key] = true
@@ -358,12 +427,17 @@ function Q.SkipStep(key)
     want("plan")
 end
 function Q.Unskip(what)
+    if Q.char.skipWays[what] then
+        Q.char.skipWays[what] = nil
+        want("update")
+        return
+    end
     if type(what) == "number" then Q.char.skipQuests[what] = nil else Q.char.skipSteps[what] = nil end
     Q.char.order = nil                                  -- back to the order of the build, where the quest has its place
     want("plan")
 end
 function Q.ResetSkips()
-    Q.char.skipQuests, Q.char.skipSteps = {}, {}
+    Q.char.skipQuests, Q.char.skipSteps, Q.char.skipWays = {}, {}, {}
     Q.char.order = nil
     want("plan")
 end

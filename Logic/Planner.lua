@@ -25,6 +25,9 @@ local _, NS = ...
 -- Planner:_fromHere), a way to the other continent costs what Planner.Crossing says, and kills for a missing level are
 -- done at a real place (opts.grindSites, World:GrindSites) with the way there and on from it. SetState also takes
 -- logUsed and logMax (places of the quest log). Without opts.game everything is as in the prototype (offline tools).
+-- planner:SetView({foot = true, noKills = {[level] = true}}) changes the simulations until SetView(nil): the first way from
+-- where the character stands goes on foot (a ship stays a ship), the kills for these levels are left out. The Route shows
+-- the steps with it and orders them without it, so leaving out a flight or kills does not change the order.
 --
 -- Time slices: the addon may compute only a few milliseconds per frame. opts.yield (optional) is called after every
 -- opts.yieldEvery-th simulation (default 1) and inside the neighbour search of New; the addon calls coroutine.yield()
@@ -376,9 +379,30 @@ function Planner:_open(x, y, continent, b)
     return {way = true, secs = secs, flight = from and {P.FlightRecord(data, from.node), P.FlightRecord(data, to.node)} or nil}
 end
 
+-- How the steps are shown (see the header); nil: as they are planned.
+function Planner:SetView(view)
+    if self.view == view then return end
+    self.view, self.fromHere = view, {}
+end
+
+-- From where the character stands on foot, only a ship or zeppelin to the other continent stays.
+function Planner:_footWay(b)
+    local ps = self.playerSite
+    local from, to = self.sc[ps], self.sc[b]
+    if from == nil or to == nil or from == to then return {way = true, secs = self:_run(ps, b)} end
+    local data = self.w.data
+    local cross = P.Crossing(data, {x = self.sx[ps], y = self.sy[ps], nodes = self.nodes,
+        nets = {[from] = {list = {}, m = {}}, [to] = P.FlightNet(data, self.nodes, to, self.nets)}}, from, to, self.sx[b], self.sy[b])
+    return {way = true, secs = cross.secs + (cross.onward or 0.0), cross = cross}
+end
+
 -- From where the character stands: also with the ready hearthstone, wherever the inn is.
 function Planner:_fromHere(b)
     local way = self.fromHere[b]
+    if not way and self.view and self.view.foot then
+        way = self:_footWay(b)
+        self.fromHere[b] = way
+    end
     if not way then
         local ps, st = self.playerSite, self.state
         way = self:_open(self.sx[ps], self.sy[ps], self.sc[ps], b)
@@ -704,6 +728,7 @@ function Planner:Simulate(seq, limit, trace, chosen, wantState)
     local result
     local hist = trace and {} or nil                        -- creature steps so far (display of the grind place)
     local game, logLimit = self.game, self.logLimit or LOG_LIMIT
+    local noKills = self.view and self.view.noKills
 
     -- Goes to a site: the way (seconds, how) as chosen, or by the hearthstone when that is much faster.
     local function go(to, tr, how)
@@ -780,6 +805,7 @@ function Planner:Simulate(seq, limit, trace, chosen, wantState)
                 site = sites[siteIdx]
                 if game then                                -- a missing level: the kills on the way, at the best place
                     local need = self:NeedLevel(task, site)
+                    if noKills and level < need and noKills[need] then level, xp = need, 0.0 end
                     local spot = level < need and self:_grindSpot(pos, siteIdx, mask, level, xp, need)
                     if spot then
                         go(spot.site, spot.tr, spot.how)
@@ -811,6 +837,7 @@ function Planner:Simulate(seq, limit, trace, chosen, wantState)
 
             -- level gate (soft): grind up to what the step needs
             local need = self:NeedLevel(task, site)
+            if noKills and level < need and noKills[need] then level, xp = need, 0.0 end
             local spot = game and siteIdx == 0 and level < need and self:_grindSpot(pos, pos, mask, level, xp, need)
             if spot then                                    -- a step without a place of its own
                 go(spot.site, spot.tr, spot.how)

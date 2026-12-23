@@ -14,11 +14,12 @@ local _, NS = ...
 --       route.logUsed, route.logMax              -- places of the quest log
 --
 -- input = {faction = "H" | "A", race = bit, class = bit, goal = "schnell" | "komplett", dungeons, elite,
---          classQuests (default true), skipQuests = {[qid] = true}, skipSteps = {[step key] = true},
+--          classQuests (default true), skipQuests = {[qid] = true}, skipSteps = {[step key] = true}, skipWays (see below),
 --          counts = {["<quest>:<objective>"] = number the log showed} or nil,
 --          order = saved list of step keys or nil, yield = function or nil, state = state}
 -- state = {level, xp, mapID, x, y (0..1 on that map), completed = {[qid] = true}, nodes = {[node id] = true},
 --          bind = inn npc id of the hearthstone or nil, hearthIn = seconds until it is ready or nil,
+--          inside = true in a dungeon,
 --          logUsed, logMax = places of the quest log in use (every quest, also those the data does not have) and in all
 --          (without them: the quests of `log` and 20),
 --          log = {[qid] = {complete = bool, objectives = {{type = "monster" | "item" | "object" | "event" | "log",
@@ -27,7 +28,11 @@ local _, NS = ...
 -- A step key is "<quest id>A", "<quest id>T" or "<quest id>O<n>" as in Data/StartPaths.lua.
 -- steps[1] may be a step without a quest: kind = "R" (ship, zeppelin) or "G" (kills until level `to`).
 -- steps[1].lead = how the way to it starts, when not on foot: {kind = "F" (go to the flight master and fly) | "H" (use the
--- hearthstone), site = where to go now (nil for "H"), from, to = flight masters or the inn (Planner.FlightRecord, InnRecord)}.
+-- hearthstone), site = where to go now (nil for "H"), from, to = flight masters or the inn (Planner.FlightRecord, InnRecord),
+-- key = stable key of this way: kind, start, end}. A step "R" has such a key too: step.wayKey.
+-- input.skipWays = {[way key] = {step, section, c}} (R:LeaveWay makes the entry): ways the player left out. While the step
+-- they lead to comes first, the way to it goes on foot: no lead, no line in `before`, no step "R". The quest and the
+-- order stay. Entries whose step is done or gone, or of another section or continent, are taken out of the table.
 -- steps[i] = {key, kind = "A" | "O" | "T", quest = id, obj = n or nil, unit, task, site = site table or nil,
 --             have, need (from the log, objectives only), onTheWay (the simulation expects it done on the way),
 --             before = {events before the step: {e = "grind" | "travel" | "hearth" | "flightpoint" | "bind", ...}},
@@ -250,6 +255,16 @@ function R.FindSection(input)
     return {key = prefix .. best, kind = "block", zones = b.zones, lo = b.lo, hi = b.hi, from = b.from, to = b.to,
         steps = b.steps, fastSteps = goal == "schnell" and b.steps or nil, open = b.open and true or false,
         needed = input.leaveStart and start and R.NeededOfStart(input, start, b) or nil}
+end
+
+-- The last block of the chain: the section when FindSection has none because nothing is open any more. Its path is empty, or
+-- holds what is left of it. nil without a chain (no path for this race or level).
+function R.LastSection(input)
+    local goal = input.goal == "komplett" and "komplett" or "schnell"
+    local chain, name = R.FindChain(input.faction, input.race, goal)
+    local b = chain and chain[#chain]
+    return b and {key = name .. ":" .. goal .. #chain, kind = "block", zones = b.zones, lo = b.lo, hi = b.hi, from = b.from, to = b.to,
+        steps = b.steps, fastSteps = goal == "schnell" and b.steps or nil, open = b.open and true or false, last = true}
 end
 
 -- ------------------------------------------------------------------ dungeon routes
@@ -601,6 +616,11 @@ function Route:_setState()
     local st, world = self.state, self.world
     -- anywhere in the data set: outside the section too, else the ways would start where the section starts
     local x, y, continent = world:PosOnMap(st.mapID, st.x, st.y)
+    if not x and st.inside and self.section.kind == "dungeon" and self.section.entrance[1] then
+        local zone                                          -- no position in there: at the entrance, where its steps are
+        x, y, zone = world:PlacePos(self.section.entrance[1])
+        continent = world:Continent(zone)
+    end
     local accepted, count = {}, 0
     for qid in pairs(st.log or {}) do
         count = count + 1
@@ -608,6 +628,7 @@ function Route:_setState()
     end
     self.logUsed, self.logMax = st.logUsed or count, st.logMax or R.LOG_MAX
     local remaining = self:_reasons()
+    self.planner:SetView(nil)                               -- an improvement given up in the middle of _buildSteps
     self.planner:SetState({x = x, y = y, continent = continent, level = st.level or 1, xp = st.xp or 0, accepted = accepted,
         remaining = remaining, nodes = st.nodes, bind = st.bind, hearthIn = st.hearthIn, logUsed = self.logUsed,
         logMax = self.logMax})
@@ -883,6 +904,13 @@ end
 -- log, so this happens once per change. Follow-up quests inside the region are in the world already.
 function Route:Update(state)
     local old = self.worldCompleted or {}
+    if self.nextRun and not state.inside and self.state.inside then self.rebuild = true end      -- out of the dungeon: the next run
+    -- the levels of a dungeon route go up with the character (DungeonSection): quests that were too high come in
+    if self.section.kind == "dungeon" and (state.level or 1) + R.DUNGEON_ABOVE > self.section.hi then
+        for _, skip in pairs(self.world.skipCode) do
+            if skip[1] == "level" and skip[2] <= state.level + R.DUNGEON_ABOVE then self.rebuild = true end
+        end
+    end
     self.state = state
     local log = state.log or {}
     for qid in pairs(state.completed or {}) do
@@ -1095,9 +1123,10 @@ end
 -- How the way to the first step starts when not on foot (see the header), from the events before it.
 local function leadOf(step)
     for _, ev in ipairs(step.before) do
-        if ev.e == "hearth" then return {kind = "H", to = ev.to} end
+        if ev.e == "hearth" then return {kind = "H", to = ev.to, key = "H:" .. ev.to.npc} end
         if ev.e == "travel" and ev.flight then
-            return {kind = "F", site = ev.flight[1], from = ev.flight[1], to = ev.flight[2]}
+            local from, to = ev.flight[1], ev.flight[2]
+            return {kind = "F", site = from, from = from, to = to, key = "F:" .. from.node .. ":" .. to.node}
         end
         if ev.e == "travel" or ev.e == "grind" then return nil end
     end
@@ -1112,6 +1141,7 @@ function Route:_travelStep(steps)
     local function make(cross, before, at)
         local t, a, b = data.travel.transports[cross.transport], data.places[cross.depart], data.places[cross.arrive]
         return {key = "travel:" .. self.section.key, kind = "R", before = before, at = at,
+            wayKey = "R:" .. t[1] .. ":" .. a[1] .. ":" .. b[1],
             site = {zone = a[1], zx = a[2], zy = a[3], x = a[4], y = a[5], kind = "transport"},
             transport = {kind = t[2], seconds = t[3], to = {zone = b[1], zx = b[2], zy = b[3], x = b[4], y = b[5]}}}
     end
@@ -1147,7 +1177,7 @@ function Route:_grindStep(steps)
         if ev.e == "grind" and not ev.gap and ev.mob and (ev.secs or 0) + (ev.way or 0) >= R.GRIND_STEP_SECS then
             local site, key = self.world.sites[ev.site], "grind:" .. ev.to
             local npc = tonumber(string.match(ev.mob, "^n(%d+)$"))
-            if not site or not npc or (self.input.skipSteps or {})[key] then return nil end
+            if not site or not npc then return nil end
             local before = {}
             for j = 1, i - 1 do before[j] = first.before[j] end
             for _ = 1, i do table.remove(first.before, 1) end
@@ -1162,8 +1192,9 @@ end
 -- A dungeon route goes into the dungeon once: first everything outside it that does not wait for the run (prerequisite
 -- quests done, dungeon quests accepted, objectives outside), then every step in the dungeon, then the rest (turn-ins).
 -- A quest with a step in the dungeon that waits for a step after the run needs a second run: it leaves this route with
--- every quest that depends on it (self.nextRun, code "nextRun") and comes with the next route of the dungeon. Other
--- sections keep their order.
+-- every quest that depends on it (self.nextRun, code "nextRun") and comes with the next route of the dungeon. Who is in the
+-- dungeon already (state.inside) does what is open in there first: nothing outside comes before it. Other sections keep
+-- their order.
 function Route:_oneRun(seq)
     self.nextRun = nil
     if not (self.section and self.section.kind == "dungeon") then return seq end
@@ -1175,11 +1206,21 @@ function Route:_oneRun(seq)
         end
         return true
     end
+    local first = 1                                      -- where the character is: before the run or in it
+    if self.state.inside then
+        local outside = {}                               -- waits for something outside
+        for _, tid in ipairs(seq) do
+            local there = not inside(tasks[tid])
+            for _, p in ipairs(tasks[tid].preds) do there = there or outside[p] end
+            outside[tid] = there or nil
+            if not there then first = 2 end
+        end
+    end
     local drop = {}
     while true do
         local phase, again = {}, false                   -- 1 before the run, 2 in it, 3 after it
         for _, tid in ipairs(seq) do
-            local task, top = tasks[tid], 1
+            local task, top = tasks[tid], first
             for _, p in ipairs(task.preds) do
                 if phase[p] and phase[p] > top then top = phase[p] end
             end
@@ -1212,15 +1253,76 @@ function Route:_oneRun(seq)
     end
 end
 
+-- ------------------------------------------------------------------ ways the player left out
+-- Continent the character is on, also when only the map is known.
+function Route:_continent()
+    local st, world = self.state, self.world
+    local _, _, continent = world:PosOnMap(st.mapID, st.x, st.y)
+    if continent ~= nil then return continent end
+    local zone = dataZone(world.data, st.mapID)
+    return zone and world:Continent(zone)
+end
+
+-- The step a way leads to: the step itself, or the one behind the ship.
+local function wayTarget(steps)
+    local first = steps[1]
+    if first and first.kind == "R" then first = steps[2] end
+    return first and first.key
+end
+
+-- Key and entry for input.skipWays to leave out how the way to the first step starts: its lead, else the ship itself. nil
+-- when the way is on foot anyway.
+function Route:LeaveWay()
+    local first = self.steps[1]
+    local key = first and (first.lead and first.lead.key or first.wayKey)
+    local target = key and wayTarget(self.steps)
+    if not target then return nil end
+    return key, {step = target, section = self.section.key, c = self:_continent()}
+end
+
+-- What of input.skipWays counts now: nil, "foot", or "ship" when the ship is left out too. Takes out what is over.
+function Route:_leftWays(steps)
+    local ways = self.input.skipWays
+    if not ways or next(ways) == nil then return nil end
+    local target, open, here, found = wayTarget(steps), {}, self:_continent(), nil
+    for _, tid in ipairs(self.shown) do open[keyOf(self.world.tasks[tid])] = true end
+    for i = 1, math.min(2, #steps) do open[steps[i].key] = true end
+    for key, entry in pairs(ways) do
+        if type(entry) ~= "table" or entry.section ~= self.section.key or not open[entry.step]
+            or (here ~= nil and entry.c ~= nil and entry.c ~= here) then
+            ways[key] = nil                                 -- setting a present key to nil is allowed while walking
+        elseif entry.step == target then
+            if string.sub(key, 1, 1) == "R" then found = "ship" else found = found or "foot" end
+        end
+    end
+    return found
+end
+
 function Route:_describe()
-    local world, planner = self.world, self.planner
+    local noKills
+    for key in pairs(self.input.skipSteps or {}) do
+        local level = tonumber(string.match(key, "^grind:(%d+)$"))
+        if level then noKills = noKills or {}; noKills[level] = true end
+    end
     self.shown = self:_fitLog(self:_oneRun(self.seq))
     self.seq = {}
     for _, tid in ipairs(self.shown) do self.seq[#self.seq + 1] = tid end
     for _, tid in ipairs(self.deferred) do self.seq[#self.seq + 1] = tid end
+    local steps = self:_buildSteps(noKills and {noKills = noKills} or nil)
+    local left = self:_leftWays(steps)
+    if left then steps = self:_buildSteps({noKills = noKills, foot = true}, left == "ship") end
+    self.steps = steps
+    self:_describeOff()
+end
+
+-- The steps of self.shown from one simulation. view: see Planner:SetView; noShip: without the ship to the first step.
+function Route:_buildSteps(view, noShip)
+    local world, planner = self.world, self.planner
     local tasks, sites = world.tasks, world.sites
     local trace, chosen = {}, {}
+    planner:SetView(view)
     local secs, level = planner:Simulate(self.shown, nil, trace, chosen)
+    planner:SetView(nil)
     self.seconds, self.endLevel = secs, level
     local log = self.state.log or {}
     local steps, byTask = {}, {}
@@ -1254,11 +1356,22 @@ function Route:_describe()
     local grind = self:_grindStep(steps)
     if grind then table.insert(steps, 1, grind) end
     local travel = self:_travelStep(steps)
-    if travel and not (self.input.skipSteps or {})[travel.key] then table.insert(steps, 1, travel) end
+    if noShip and steps[1] then                             -- to the step itself: no flight before or after the ship either
+        local rest = {}
+        for _, ev in ipairs(steps[1].before) do
+            if ev.e ~= "travel" and ev.e ~= "hearth" then rest[#rest + 1] = ev end
+        end
+        steps[1].before = rest
+    elseif travel then
+        table.insert(steps, 1, travel)
+    end
     if steps[1] then steps[1].lead = leadOf(steps[1]) end
-    self.steps = steps
+    return steps
+end
 
-    -- not in the path
+-- What is not in the path, and why (self.offPath).
+function Route:_describeOff()
+    local world, tasks, log = self.world, self.world.tasks, self.state.log or {}
     local inPath = {}
     for _, tid in ipairs(self.shown) do inPath[tasks[tid].quest.id] = true end
     local off, deferred = {}, {}

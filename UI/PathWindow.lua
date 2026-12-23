@@ -108,11 +108,13 @@ local function items()
             text = s.place and Tx.ZoneName(s.place) or L.noPlace, meta = meta}
         if isOpen then
             shown = shown + count
+            if s.first == 1 and steps[1].lead then list[#list + 1] = {kind = "way", step = steps[1]} end
             for n = s.first, s.last do
                 local step = steps[n]
                 for _, ev in ipairs(step.before or {}) do
                     local text = Tx.EventText(ev)
-                    if text then list[#list + 1] = {kind = "event", text = text, glyph = V.EventGlyph(ev), warn = ev.gap} end
+                    local transport = n == 1 and step.lead and (ev.e == "travel" or ev.e == "hearth")      -- a row of its own
+                    if text and not transport then list[#list + 1] = {kind = "event", text = text, glyph = V.EventGlyph(ev), warn = ev.gap} end
                 end
                 list[#list + 1] = {kind = "step", step = step, n = n}
             end
@@ -173,9 +175,9 @@ local function newRow(content)
             open[self.toggle] = not self.isOpen
             if pathPage and pathPage.refresh then pathPage.refresh() end
         elseif button == "RightButton" then
-            if self.step then UI.StepMenu(self, self.step) end
-        elseif self.step then
-            UI.StepClick(self.step)
+            if self.entry then UI.StepMenu(self, self.entry) end
+        elseif self.entry then
+            UI.StepClick(self.entry)
         elseif self.qid then
             UI.StepClick(nil, self.qid)
         end
@@ -183,7 +185,7 @@ local function newRow(content)
     -- hooked: the row style keeps its own hover highlight
     row:HookScript("OnEnter", function(self)
         showHover(self, true)
-        if self.step or self.qid then UI.StepTooltip(self, self.step, self.qid) end
+        if self.entry or self.qid then UI.StepTooltip(self, self.entry, self.qid) end
     end)
     row:HookScript("OnLeave", function(self)
         if not mouseOver(self) then showHover(self, false) end
@@ -235,7 +237,7 @@ function FILL.head(row, item, width)
 end
 
 function FILL.partners(row, item)
-    row.qid, row.step = item.card.quest, item.step
+    row.qid, row.step, row.entry = item.card.quest, item.step, {step = item.step}
     icon(row, "group", "warning", 20, PARTNER_H)
     put(row.title, row, 38, 4, 12)
     style(row.title, "body", "text", Tx.QuestName(item.card.quest))
@@ -266,17 +268,35 @@ function FILL.event(row, item)
     return EVENT_H, {still = true}
 end
 
+-- The transport to the first step: what is to do now, left out on its own.
+function FILL.way(row, item, width)
+    local step = item.step
+    local view = V.Card(step, true)
+    row.entry = {step = step, way = true}
+    icon(row, view.type, "gold", ICON_X, STEP_H)
+    local split = math.floor(width * DETAIL_AT)
+    put(row.title, row, TITLE_X, 4, width - split + 8)
+    style(row.title, "body", "goldText", UI.EntryTitle(row.entry))
+    put(row.detail, row, split, 5, TIME_W + 12)
+    style(row.detail, "caption", "dim", view.place)
+    row.time:ClearAllPoints(); row.time:SetPoint("TOPRIGHT", row, "TOPRIGHT", -10, -5); row.time:SetWidth(TIME_W)
+    style(row.time, "caption", "gold", L.now)
+    button(row, L.skip, 2, function() Q.SkipWay(step) end, false)
+    row.hoverOnly = true
+    return STEP_H, {selected = true}
+end
+
 function FILL.step(row, item, width)
-    local step, now = item.step, item.n == 1
-    row.qid, row.step = step.quest, step
+    local step, now = item.step, item.n == 1 and not item.step.lead
+    row.qid, row.step, row.entry = step.quest, step, {step = step}
     put(row.num, row, NUM_X, 5); row.num:SetWidth(24)
     style(row.num, "caption", "dim", item.n)
     icon(row, V.Type(step), now and "gold" or "textSoft", ICON_X, STEP_H)
     local split = math.floor(width * DETAIL_AT)
-    local count = V.Count(step)
+    local count, verb = V.Count(step), V.StepVerb(step)
     put(row.title, row, TITLE_X, 4, width - split + 8)
     style(row.title, "body", now and "goldText" or (step.onTheWay and "dim" or "text"),
-        V.Title(step) .. (count and "  |cff" .. Th.PaletteHex("dim") .. count .. "|r" or ""))
+        (verb and "|cff" .. Th.PaletteHex("dim") .. verb .. "|r " or "") .. V.Title(step) .. (count and "  |cff" .. Th.PaletteHex("dim") .. count .. "|r" or ""))
     local heavy = V.Heavy(step.quest)
     local parts = {}
     if heavy then parts[1] = heavy == "dungeon" and L.dungeonQuest or L.groupQuest end
@@ -286,7 +306,7 @@ function FILL.step(row, item, width)
     style(row.detail, "caption", heavy and "warning" or "dim", table.concat(parts, ", "))
     row.time:ClearAllPoints(); row.time:SetPoint("TOPRIGHT", row, "TOPRIGHT", -10, -5); row.time:SetWidth(TIME_W)
     style(row.time, "caption", now and "gold" or "dim", now and L.now or span(step.at))
-    button(row, L.skip, 2, function() Q.SkipStep(step.key) end, false)
+    button(row, L.skip, 2, function() UI.SkipEntry({step = step}) end, false)
     row.hoverOnly = true
     return STEP_H, {selected = now}
 end
@@ -309,7 +329,7 @@ end
 
 -- Fills a (reused) row for an item and returns its height.
 local function fill(row, item, width)
-    row.qid, row.step, row.action, row.toggle, row.hoverOnly = nil, nil, nil, nil, false
+    row.qid, row.step, row.entry, row.action, row.toggle, row.hoverOnly = nil, nil, nil, nil, nil, false
     for _, part in ipairs({row.num, row.title, row.time, row.detail, row.icon, row.sep, row.bar, row.button}) do part:Hide() end
     local height, look = FILL[item.kind](row, item, width)
     Th.UpdateRow(row, {flat = look.flat, section = look.section, selected = look.selected})

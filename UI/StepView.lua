@@ -1,6 +1,6 @@
 local _, NS = ...
 -- What a step looks like, in one place for the step window, the path window and the map: its type with a symbol
--- (Media/Steps.tga), the action, the name, the line under it. Display only: nothing here plans, clicks or creates frames.
+-- (Media/Steps.tga), the action, the name, the line under it, its place, a drop chance as text. Display only: nothing here plans, clicks or creates frames.
 local Q, L, Tx, A = NS.Quest, NS.Labels, NS.Texts, NS.Adapter
 local Th = NS.Theme
 local V = {}
@@ -10,7 +10,7 @@ NS.View = V
 local ATLAS, GRID = "Interface\\AddOns\\ZenialQuest\\Media\\Steps.tga", 4
 -- order of the cells in _dev/tools/generate_quest_steps.py
 local CELLS = {accept = 0, turnin = 1, kill = 2, collect = 3, use = 4, talk = 5, explore = 6, ship = 7, zeppelin = 8, fly = 9,
-    hearth = 10, grind = 11, dungeon = 12, skip = 13, group = 14, more = 15}
+    hearth = 10, useitem = 4, grind = 11, dungeon = 12, skip = 13, group = 14, more = 15}
 
 function V.SetGlyph(texture, name, colorKey, alpha)
     if name == "chevronUp" then                                  -- the shared arrow down, upside down
@@ -19,6 +19,7 @@ function V.SetGlyph(texture, name, colorKey, alpha)
         texture:SetTexCoord(c[1], c[2], c[4], c[3])
         return true
     end
+    if name == "goal" then name = "dot" end                      -- an objective of an unknown kind
     local cell = CELLS[name]
     if not cell then return Th.SetIcon(texture, name, colorKey, alpha) end       -- one of the shared atlas
     local column, row = cell % GRID, math.floor(cell / GRID)
@@ -30,24 +31,31 @@ function V.SetGlyph(texture, name, colorKey, alpha)
 end
 
 -- ------------------------------------------------------------------ types
-local UNIT_TYPE = {kill = "kill", item = "collect", object = "use", use = "use", explore = "explore"}
-
--- An objective the data calls "kill" and the planner "use" is a friendly NPC to speak to.
-local function isTalk(step)
-    if step.kind ~= "O" or not step.task or step.task.unit ~= "use" then return false end
-    local data = Q.Data()
-    local rec = data and data.quests[step.quest]
-    local o = rec and rec.o and rec.o[step.obj]
-    return o ~= nil and o.t == "kill"
-end
-
+-- Type of a step: what the player does there. The action of an objective comes from the logic (task.act); "goal" when
+-- nothing says it (reputation, a spell): then no verb and no symbol is guessed.
 function V.Type(step)
     if step.kind == "R" then return step.transport and step.transport.kind == "z" and "zeppelin" or "ship" end
     if step.kind == "G" then return "grind" end
     if step.kind == "T" then return "turnin" end
     if step.kind == "A" then return step.task and step.task.unit == "item" and "collect" or "accept" end
-    if isTalk(step) then return "talk" end
-    return step.task and UNIT_TYPE[step.task.unit] or "use"
+    return step.task and step.task.act or "goal"
+end
+
+-- Type of the transport before a step.
+function V.WayType(step)
+    local lead = step.lead
+    if lead.kind == "H" then return "hearth" end
+    if lead.kind == "R" then return lead.transport == "z" and "zeppelin" or "ship" end
+    return "fly"
+end
+
+-- The verb in front of a name in a list, only where the symbol alone does not say it.
+local SAID = {accept = true, turnin = true, kill = true, grind = true, ship = true, zeppelin = true, goal = true}
+function V.ListVerb(kind) return kind and not SAID[kind] and Tx.Verb(kind) or nil end
+function V.StepVerb(step)
+    local kind = V.Type(step)
+    if step.kind == "A" and kind == "collect" then return L.startItem end
+    return V.ListVerb(kind)
 end
 
 -- Symbol of an event before a step (Route step.before).
@@ -64,12 +72,19 @@ function V.Heavy(qid)
 end
 
 -- ------------------------------------------------------------------ places
--- Where the player has to go now: the flight master or harbour when the way starts there, else the step itself; nil
--- when there is no place (hearthstone, unknown).
-function V.Goal(step)
-    if not step then return nil end
-    if step.lead then return step.lead.site end
-    return step.site
+-- Three places, never mixed: V.Way = where the transport to the step starts (flight master, harbour), nil without one or
+-- when there is nothing to walk to (hearthstone); V.Place = the place of the step itself; V.Now = where to go now. The
+-- interface works with entries {step, way}: `way` means the transport before the step, else the step itself.
+function V.Way(step) return step and step.lead and step.lead.site or nil end
+function V.Place(step) return step and step.site or nil end
+function V.Now(step)
+    if step and step.lead then return step.lead.site end
+    return step and step.site or nil
+end
+function V.Site(entry)
+    if not entry then return nil end
+    if entry.way then return V.Way(entry.step) end
+    return V.Place(entry.step)
 end
 
 local function atHand(site)
@@ -85,11 +100,10 @@ end
 
 -- ------------------------------------------------------------------ the current step
 local function travelView(lead, step)
-    local view = {type = "fly", verb = L.flyVerb, site = lead.site, step = step, lead = lead}
+    local view = {type = V.WayType(step), verb = L.flyVerb, site = lead.site, step = step, lead = lead}
     if lead.kind == "H" then
-        view.type, view.verb, view.title = "hearth", L.hearthVerb, Tx.InnName(lead.to)
+        view.verb, view.title = L.hearthVerb, Tx.InnName(lead.to)
     elseif lead.kind == "R" then
-        view.type = lead.transport == "z" and "zeppelin" or "ship"
         view.verb = lead.transport == "z" and L.zeppelinVerb or L.shipVerb
         view.title = lead.to and lead.to.zone and Tx.ZoneName(lead.to.zone) or "?"
         view.place = lead.site and string.format(L.departure, Tx.ZoneName(lead.site.zone))
@@ -100,11 +114,11 @@ local function travelView(lead, step)
     return view
 end
 
--- What the card of the current step says: {type, verb, forQuest (quest an objective belongs to), title, place (line
--- under the title, nil when arrow and distance say enough), site, have, need, step, lead}. When the way to the step
--- starts with a flight, the hearthstone or a harbour, the card shows that and the step itself follows in the list.
-function V.Card(step)
-    if step.lead then return travelView(step.lead, step) end
+-- What the card says about a step, or about the transport before it (way): {type, verb, forQuest (quest an objective
+-- belongs to), title, place (line under the title, nil when arrow and distance say enough), site, have, need, step,
+-- lead}. A step whose way starts with a transport comes as two entries: first the transport, then the step.
+function V.Card(step, way)
+    if way and step.lead then return travelView(step.lead, step) end
     local kind = V.Type(step)
     local view = {type = kind, step = step, site = step.site}
     local _, name = Tx.StepParts(step)
@@ -123,6 +137,11 @@ function V.Card(step)
         view.verb = Tx.Verb(kind)
         view.forQuest = Tx.QuestName(step.quest)
         if view.forQuest == name then view.forQuest = nil end           -- no name of its own: the quest is the title
+        if kind == "goal" then                                           -- what the game's log calls it
+            for _, o in ipairs(A.QuestObjectives(step.quest)) do
+                if o.index == step.obj then view.title = Tx.GoalName({}, o.text) end
+            end
+        end
         view.place = elsewhere(step.site)
         view.have, view.need = V.Progress(step)
     else
@@ -147,8 +166,32 @@ function V.Progress(step)
     return nil
 end
 
+-- ------------------------------------------------------------------ drop chance
+-- How often a source ("n123") drops the item of an objective: value 0..1, "known" | "estimated"; nil when unknown. The
+-- planner's own assumptions (task.yields) are never shown.
+function V.Chance(task, key)
+    local c = task and task.chance and task.chance[key]
+    if type(c) ~= "table" or type(c[1]) ~= "number" then return nil end
+    return c[1], c[2]
+end
+
+-- The chance as text: "48 %", "etwa 35 %", "unter 1 %"; nil when unknown.
+function V.ChanceText(value, kind)
+    if not value then return nil end
+    if value < 0.01 then return string.format(L.chanceTiny) end
+    local percent = math.min(100, math.floor(value * 100 + 0.5))
+    return string.format(kind == "known" and L.chance or L.chanceAbout, percent)
+end
+
+-- The same as a line of a tooltip.
+function V.ChanceLine(value, kind)
+    if not value then return L.chanceUnknown end
+    if kind == "known" then return string.format(L.chanceKnown, V.ChanceText(value, kind)) end
+    return string.format(L.chanceGuess, V.ChanceText(value, kind))
+end
+
 -- ------------------------------------------------------------------ steps in a list
--- Name and count of a step in a list; the symbol stands for the verb.
+-- Name of a step in a list; the verb stands before it (V.ListVerb) or the symbol says it.
 function V.Title(step)
     if step.kind == "G" then return Tx.StepTitle(step) end
     local _, name = Tx.StepParts(step)

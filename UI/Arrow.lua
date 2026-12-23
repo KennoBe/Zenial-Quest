@@ -36,7 +36,7 @@ local function cfg()
 end
 
 -- ------------------------------------------------------------------ position math (shared)
--- Yards and bearing (0 = north, counter-clockwise like GetPlayerFacing) from the player to the site of a step; nil
+-- Arrow.Locate: yards and bearing (0 = north, counter-clockwise like GetPlayerFacing) from the player to a place; nil
 -- when the position, the site or the continent is unknown, or when the two are on different continents (the travel
 -- step names the way over).
 -- An objective with several places (a creature or item over a whole area): the planner picked one place from where it
@@ -63,8 +63,11 @@ local function nearestSite(step, world, px, py, continent)
     return best
 end
 
-function Arrow.Locate(step)
-    local site, route = NS.View.Goal(step), Q.route             -- the flight master or harbour when the way starts there
+-- Yards and bearing to the place of a step, or with `way` to where the transport before it starts (flight master, harbour).
+function Arrow.Locate(step, way)
+    local site, route
+    if way then site = NS.View.Way(step) else site = NS.View.Place(step) end
+    route = Q.route
     if not (site and site.x and site.y and route and route.world) then return nil end
     local mapID, x, y = A.Position()
     if not (mapID and x) then return nil end
@@ -72,7 +75,7 @@ function Arrow.Locate(step)
     local px, py, continent = world:PosOnMap(mapID, x, y)
     if not px then return nil end
     -- only the current step moves to the place at hand: the later ones are planned from other places
-    local near = step == Q.Current() and not step.lead and nearestSite(step, world, px, py, continent) or site
+    local near = not way and not step.lead and step == Q.Current() and nearestSite(step, world, px, py, continent) or site
     if near ~= site then                                   -- the step now leads to the nearer place: map and window follow
         step.site, site = near, near
         if NS.MapLine and NS.MapLine.Refresh then pcall(NS.MapLine.Refresh) end
@@ -241,8 +244,8 @@ end
 -- One tick: where the step is, which state, rotation and bob. The texts are only set on every fourth tick.
 local function update(texts)
     local step = Q.Current()
-    if not (enabled() and NS.View.Goal(step)) then return hide() end
-    distance, bearing = Arrow.Locate(step)
+    if not (enabled() and NS.View.Now(step)) then return hide() end
+    distance, bearing = Arrow.Locate(step, step.lead ~= nil)
     if not distance then return hide() end
     if state == "hidden" then setContent(true); texts = true end
     local here = plateUnit ~= nil or distance < HERE_YARDS or (state == "here" and distance < LEAVE_YARDS)
@@ -279,7 +282,7 @@ goalName = function(step)
     if not step then return nil end
     local Tx = NS.Texts
     if step.kind == "R" then return Tx.StepTitle(step) end
-    if step.lead then return NS.View.Card(step).title end
+    if step.lead then return NS.View.Card(step, true).title end
     local target = (step.site and step.site.who) or (step.task and step.task.target)
     return (target and Tx.TargetName(target)) or (step.quest and Tx.QuestName(step.quest)) or nil
 end

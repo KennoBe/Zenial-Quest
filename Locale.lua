@@ -92,10 +92,12 @@ NS.Labels = {
     dungeonChoice = tr("%s (%d Quests)", "%s (%d quests)"),
     skipStep = tr("Schritt auslassen", "Leave out step"),
     skipQuest = tr("Quest auslassen", "Leave out quest"),
+    skipWay = tr("Transport auslassen", "Leave out transport"),
     -- step window card
     allGoalsDone = tr("Alle Ziele erledigt", "All objectives done"),
     goalPlace = tr("Ort aufsuchen", "Go to the place"),
-    goalUnknown = tr("Ziel", "Objective"),
+    goalVerb = tr("Ziel", "Objective"),
+    goalUnknown = tr("Weiteres Ziel", "Another objective"),
     -- path window
     offPathCount = tr("Weitere Quests, nicht im Pfad (%d)", "Other quests, not in the path (%d)"),
     bringBack = tr("Zurückholen", "Take back"),
@@ -104,6 +106,7 @@ NS.Labels = {
     showTooltips = tr("Questzeilen in Tooltips", "Quest lines in tooltips"),
     -- step window (thread design)
     levelNow = tr("Stufe %d, %d %%", "Level %d, %d%%"),
+    levelIn = tr("Stufe %d in %s", "Level %d in %s"),
     levelRange = tr("Stufen %d–%d", "Levels %d–%d"),
     xpNow = tr("%s von %s EP, es fehlen %s", "%s of %s XP, %s missing"),
     xpGainMany = tr("Geschätzt: die nächsten %d Schritte bringen %d %%", "Estimate: the next %d steps bring %d%%"),
@@ -123,11 +126,21 @@ NS.Labels = {
     groupQuest = tr("Gruppenquest", "Group quest"),
     dungeonQuest = tr("Dungeon-Quest", "Dungeon quest"),
     logFull = tr("Questlog voll (%d/%d): erst abgeben oder abbrechen", "Quest log full (%d/%d): turn in or abandon first"),
-    otherTargets = tr("Weitere Ziele", "Other targets"),
+    -- the groups of the step window
+    near = tr("In der Nähe", "Nearby"),
+    nextUp = tr("Danach", "Then"),
+    afterAccept = tr("Nach der Annahme", "After accepting"),
+    afterAcceptOne = tr("Nach der Annahme: %s", "After accepting: %s"),
     afterCombat = tr("Ändert sich nach dem Kampf", "Changes after combat"),
+    itemFallback = tr("Gegenstand", "Item"),
+    useOn = tr("Benutze %s an %s", "Use %s on %s"),
+    useOne = tr("Benutze %s", "Use %s"),
+    onTarget = tr("an %s", "on %s"),
     -- the list and the menu of the step window
     moreSteps = tr("Mehr Schritte", "More steps"),
     fewerSteps = tr("Weniger Schritte", "Fewer steps"),
+    less = tr("Weniger", "Less"),
+    stepsLeft = tr("Noch %d Schritte", "%d more steps"),
     wholePath = tr("Ganzer Pfad", "Whole path"),
     menu = tr("Menü", "Menu"),
     density = tr("Umfang", "Amount shown"),
@@ -137,6 +150,11 @@ NS.Labels = {
     detailed = tr("Detailliert", "Detailed"),
     moreTargets = tr("+%d weitere", "+%d more"),
     chance = tr("%d %%", "%d%%"),
+    chanceAbout = tr("etwa %d %%", "about %d%%"),
+    chanceTiny = tr("unter 1 %%", "under 1%%"),
+    chanceKnown = tr("Dropchance: %s", "Drop chance: %s"),
+    chanceGuess = tr("Dropchance geschätzt: %s", "Drop chance, estimated: %s"),
+    chanceUnknown = tr("Dropchance unbekannt", "Drop chance unknown"),
     -- group (partners from ZENIAL Community)
     cardGroup = tr("Gruppe", "Group"),
     groupHints = tr("Zeigen, wer dieselben Quests hat (ZENIAL Community)", "Show who has the same quests (ZENIAL Community)"),
@@ -211,6 +229,29 @@ function T.TargetName(target)
     return dataName(list and list[id])
 end
 
+-- Name of an item: the client's, else the data set's, else just "item".
+function T.ItemName(id)
+    local read = type(C_Item) == "table" and C_Item.GetItemNameByID
+    if id and type(read) == "function" then
+        local ok, name = pcall(read, id)
+        if ok and not NS.Adapter.Secret(name) and type(name) == "string" and name ~= "" then return name end
+    end
+    return id and T.TargetName({"i", id}) or L.itemFallback
+end
+
+-- "Use Blackjack on Lazy Peon"; without a target (the item is used at a place) "Use Blackjack".
+function T.UseItem(id, target)
+    if not target then return string.format(L.useOne, T.ItemName(id)) end
+    return string.format(L.useOn, T.ItemName(id), target)
+end
+
+-- What an objective is about: its creature, object or item; the item to use at a place; else the quest (a place to go to, a
+-- creature that only counts and has no name for the player).
+function T.ObjectiveName(step)
+    local task = step.task
+    return T.TargetName(task.target) or (task.useItem and T.ItemName(task.useItem)) or T.QuestName(step.quest)
+end
+
 -- Headline of a step: verb and quest (accept, turn in) or verb and target (objectives).
 -- Name of a zone of the data set: the game's own map name (language of the client), else the data set's.
 local function zoneName(zone)
@@ -224,8 +265,8 @@ end
 T.ZoneName = zoneName
 
 -- Verb of a step type (UI/StepView.lua V.Type).
-local VERBS = {accept = L.accept, turnin = L.turnin, kill = L.kill, collect = L.collect, use = L.use, talk = L.talk,
-    explore = L.explore}
+local VERBS = {accept = L.accept, turnin = L.turnin, kill = L.kill, collect = L.collect, use = L.use, useitem = L.use,
+    talk = L.talk, explore = L.explore, goal = L.goalVerb}
 function T.Verb(kind) return VERBS[kind] or L.use end
 
 function T.StepTitle(step)
@@ -241,8 +282,9 @@ function T.StepTitle(step)
     elseif step.kind == "T" then
         return L.turnin .. ": " .. T.QuestName(step.quest)
     end
-    local name = T.TargetName(task.target) or T.QuestName(step.quest)
-    local text = T.Verb(NS.View.Type(step)) .. ": " .. name
+    local kind, text = NS.View.Type(step), nil
+    if kind == "useitem" then text = T.UseItem(task.useItem, T.TargetName(task.target))
+    else text = T.Verb(kind) .. ": " .. T.ObjectiveName(step) end
     if step.need and step.need > 1 then text = text .. string.format(" %d/%d", step.have or 0, step.need) end
     return text
 end
@@ -257,7 +299,7 @@ function T.StepParts(step)
     elseif step.kind == "T" then
         return L.turnin, T.QuestName(step.quest)
     end
-    return T.Verb(NS.View.Type(step)), T.TargetName(task.target) or T.QuestName(step.quest)
+    return T.Verb(NS.View.Type(step)), T.ObjectiveName(step)
 end
 
 -- Second line: who (accept, turn in) or which quest (objectives).
@@ -304,26 +346,15 @@ function T.EventText(ev)
     return nil
 end
 
--- What a quest asks for, from the data set (for a quest that is not in the log yet): {{text, done = 0, need, finished = false}}.
--- Only the objectives the planner knows (creatures, objects, items, places); a missing count gives need = 0.
-local GOAL_KIND = {kill = "n", use = "n", object = "o", item = "i"}
-function T.QuestGoals(qid)
-    local data = NS.Quest.Data()
-    local rec = data and data.quests[qid]
-    local out = {}
-    for _, o in ipairs(rec and rec.o or {}) do
-        local kind = GOAL_KIND[o.t]
-        local text
-        if kind then
-            text = T.TargetName({kind, o.id}) or L.goalUnknown
-        elseif o.t == "explore" or o.t == "hint" then
-            text = L.goalPlace
-        end
-        if text then
-            out[#out + 1] = {text = text, done = 0, need = type(o.c) == "number" and o.c or 0, finished = false, type = o.t}
-        end
+-- Name of one objective of a quest (Q.Goals): the game's own line without its count while the quest is in the log, else the
+-- creature, object or item of the data set.
+function T.GoalName(goal, line)
+    if line then
+        local text = line:gsub("%s*:?%s*%d+%s*/%s*%d+%s*$", ""):gsub("^%d+%s*/%s*%d+%s+", "")
+        if text ~= "" then return text end
     end
-    return out
+    if goal.useItem and not goal.target then return T.UseItem(goal.useItem) end
+    return T.TargetName(goal.target) or (goal.act == "explore" and L.goalPlace) or L.goalUnknown
 end
 
 -- Why a quest is not in the path ({quest, code, arg} of Route offPath).

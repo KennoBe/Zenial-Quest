@@ -1,7 +1,8 @@
 local _, NS = ...
 -- Path on the minimap: small dots for the next steps and a thin line from the player through them, as on the world
--- map but only the next MAX_STEPS steps that lie inside the minimap. The current step is the only one that is kept
--- on the edge when it lies outside. Own plain frames on the Minimap (no mouse, no scripts besides the driver); no
+-- map but only the next MAX_STEPS steps that lie inside the minimap. Where to go now (the current step, or the transport
+-- to it) is the only one that is kept on the edge when it lies outside. A transport and the kills for a level have their
+-- symbol instead of the dot. Own plain frames on the Minimap (no mouse, no scripts besides the driver); no
 -- Blizzard frame, pin or tracker is changed and no event of the CallbackEvent list is registered.
 -- The player is always in the centre, so only distance and bearing of a step matter: they come from UI.Arrow.Locate
 -- (world yards, 0 = north, counter-clockwise). The picture follows a rotating minimap (CVar rotateMinimap), the
@@ -13,6 +14,8 @@ local Theme = NS.Theme
 local MAX_STEPS = 5
 local TICK = 0.1                -- seconds between two looks
 local DOT, DOT_CURRENT = 7, 10  -- dot sizes
+local GLYPH = 12                -- symbol of a transport and of the kills for a level, instead of the dot
+local OWN_SYMBOL = {fly = true, ship = true, zeppelin = true, grind = true}
 local THICKNESS = 1.5
 local MARGIN = 2                -- the clamped dot keeps this far from the edge
 
@@ -86,6 +89,7 @@ local function newDot(index)
     dot.core = dot:CreateTexture(nil, "OVERLAY")
     dot.core:SetPoint("TOPLEFT", dot, "TOPLEFT", 1, -1); dot.core:SetPoint("BOTTOMRIGHT", dot, "BOTTOMRIGHT", -1, 1)
     call(dot.core.SetAtlas, dot.core, "WhiteCircle-RaidBlips")
+    dot.symbol = dot:CreateTexture(nil, "OVERLAY"); dot.symbol:SetAllPoints()
     dots[index] = dot
     return dot
 end
@@ -122,10 +126,10 @@ local function enabled()
     return Q.db and Q.db.ui.miniMapShown ~= false and Q.status == "ready"
 end
 
-local function locate(step)
+local function locate(step, way)
     local arrow = (NS.UI or {}).Arrow
     if not (arrow and arrow.Locate) then return nil end
-    return arrow.Locate(step)
+    return arrow.Locate(step, way)
 end
 
 local function refresh(force)
@@ -154,25 +158,28 @@ local function refresh(force)
     local half = size / 2 - MARGIN
     local current = Q.Current()
 
-    -- the next steps: offset on the minimap; a step on another continent or without a site breaks the chain
+    -- the transport to the first step and the next steps, each at its own place: offset on the minimap; one on another
+    -- continent or without a place breaks the chain, and no line runs along a flight
     local nodes, counted, chain = {}, 0, true
-    for _, step in ipairs(Q.Steps()) do
-        if step.site or step.lead then
+    local function add(step, way, isCurrent)
+        local distance, bearing = locate(step, way)
+        if not distance then chain = false; return end
+        local x, y, within = M.ToMinimap(distance, bearing, facing, perYard, half, square)
+        if within or isCurrent then
+            local kind = way and NS.View.WayType(step) or NS.View.Type(step)
+            nodes[#nodes + 1] = {x = x, y = y, current = isCurrent, joined = chain, symbol = OWN_SYMBOL[kind] and kind or nil}
+        end
+        chain = within
+    end
+    for n, step in ipairs(Q.Steps()) do
+        if n == 1 and step.lead then
+            if NS.View.Way(step) then add(step, true, true) end
+            chain = false
+        end
+        if step.site then
             counted = counted + 1
             if counted > MAX_STEPS then break end
-            local distance, bearing = locate(step)
-            if distance then
-                local x, y, within = M.ToMinimap(distance, bearing, facing, perYard, half, square)
-                local isCurrent = step == current
-                if within or isCurrent then
-                    nodes[#nodes + 1] = {x = x, y = y, current = isCurrent, within = within, joined = chain}
-                    chain = within and not step.lead or false      -- no line runs along a flight
-                else
-                    chain = false
-                end
-            else
-                chain = false
-            end
+            add(step, nil, step == current and not step.lead)
         end
     end
 
@@ -180,8 +187,10 @@ local function refresh(force)
     for index, node in ipairs(nodes) do
         local dot = dots[index] or newDot(index)
         local isCurrent = node.current
-        local px2 = isCurrent and DOT_CURRENT or DOT
+        local px2 = node.symbol and GLYPH or isCurrent and DOT_CURRENT or DOT
         dot:SetSize(px2, px2)
+        dot.ring:SetShown(not node.symbol); dot.core:SetShown(not node.symbol); dot.symbol:SetShown(node.symbol ~= nil)
+        if node.symbol then NS.View.SetGlyph(dot.symbol, node.symbol, isCurrent and "gold" or "goldText") end
         Theme.Tint(dot.ring, "SetVertexColor", "gold")
         Theme.Tint(dot.core, "SetVertexColor", isCurrent and "gold" or "panel")
         dot:ClearAllPoints()

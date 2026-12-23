@@ -64,7 +64,7 @@ local function nearestSite(step, world, px, py, continent)
 end
 
 function Arrow.Locate(step)
-    local site, route = step and step.site, Q.route
+    local site, route = NS.View.Goal(step), Q.route             -- the flight master or harbour when the way starts there
     if not (site and site.x and site.y and route and route.world) then return nil end
     local mapID, x, y = A.Position()
     if not (mapID and x) then return nil end
@@ -72,7 +72,7 @@ function Arrow.Locate(step)
     local px, py, continent = world:PosOnMap(mapID, x, y)
     if not px then return nil end
     -- only the current step moves to the place at hand: the later ones are planned from other places
-    local near = step == Q.Current() and nearestSite(step, world, px, py, continent) or site
+    local near = step == Q.Current() and not step.lead and nearestSite(step, world, px, py, continent) or site
     if near ~= site then                                   -- the step now leads to the nearer place: map and window follow
         step.site, site = near, near
         if NS.MapLine and NS.MapLine.Refresh then pcall(NS.MapLine.Refresh) end
@@ -93,6 +93,7 @@ end
 
 -- The NPC of a step: whom it is accepted from or turned in to, or the creature of an objective.
 local function npcOfStep(step)
+    if step and step.lead then return nil end                -- first the way there
     local who = step and step.site and step.site.who
     if type(who) == "table" and who[1] == "n" then return who[2] end
     local target = step and step.task and step.task.target
@@ -240,7 +241,7 @@ end
 -- One tick: where the step is, which state, rotation and bob. The texts are only set on every fourth tick.
 local function update(texts)
     local step = Q.Current()
-    if not (enabled() and step and step.site) then return hide() end
+    if not (enabled() and NS.View.Goal(step)) then return hide() end
     distance, bearing = Arrow.Locate(step)
     if not distance then return hide() end
     if state == "hidden" then setContent(true); texts = true end
@@ -278,6 +279,7 @@ goalName = function(step)
     if not step then return nil end
     local Tx = NS.Texts
     if step.kind == "R" then return Tx.StepTitle(step) end
+    if step.lead then return NS.View.Card(step).title end
     local target = (step.site and step.site.who) or (step.task and step.task.target)
     return (target and Tx.TargetName(target)) or (step.quest and Tx.QuestName(step.quest)) or nil
 end

@@ -42,7 +42,9 @@ NS.Labels = {
     autoTurnIn = tr("Quests des Pfads automatisch abgeben", "Turn in path quests automatically"),
     preview = tr("Vorschau", "Preview"),
     cardPath = tr("Pfad", "Path"),
-    hideStepBar = tr("Ausblenden (Minikartensymbol blendet wieder ein)", "Hide (the minimap icon shows it again)"),
+    hideStepBar = tr("Fenster ausblenden", "Hide window"),
+    hideStepBarHint = tr("Ausgeblendet. Ein Klick auf das ZENIAL-Symbol an der Minikarte zeigt das Fenster wieder.",
+        "Hidden. A click on the ZENIAL icon at the minimap shows the window again."),
     stepBarHidden = tr("Schrittfenster ausgeblendet", "Step window hidden"),
     cardDisplay = tr("Anzeige", "Display"),
     cardHelpers = tr("Hilfen", "Helpers"),
@@ -59,20 +61,26 @@ NS.Labels = {
     elite = tr("Gruppenquests", "Group quests"),
     classQuests = tr("Klassenquests", "Class quests"),
     skip = tr("Auslassen", "Leave out"),
-    unskip = tr("Wieder aufnehmen", "Take back"),
     resetSkips = tr("Ausgelassenes zurücksetzen", "Reset left-out quests"),
     waypoint = tr("Wegpunkt", "Waypoint"),
     path = tr("Pfad", "Path"),
     offPath = tr("Nicht im Pfad", "Not in the path"),
     -- UI/StepBar.lua, UI/PathWindow.lua, UI/Settings.lua
     settings = tr("Einstellungen", "Settings"),
-    showStepBar = tr("Schrittleiste anzeigen", "Show step bar"),
+    showStepBar = tr("Schrittfenster anzeigen", "Show step window"),
     showMapLine = tr("Pfad auf der Weltkarte", "Path on the world map"),
-    openPath = tr("Pfad öffnen", "Open path"),
     foldSteps = tr("Nächste Schritte einklappen", "Fold away the next steps"),
     unfoldSteps = tr("Nächste Schritte zeigen", "Show the next steps"),
-    pathTime = tr("Dauer %d:%02d h", "Time %d:%02d h"),
-    pathEnd = tr("am Ende Stufe %.1f", "level %.1f at the end"),
+    pathDone = tr("%d von %d Quests abgegeben", "%d of %d quests turned in"),
+    pathForecast = tr("Noch %s, danach voraussichtlich Stufe %d", "Time left: %s, then probably level %d"),
+    pathForecastTime = tr("Noch %s", "Time left: %s"),
+    sectionMeta = tr("%s, %s", "%s, %s"),
+    sectionLevel = tr("bis Stufe %d", "to level %d"),
+    now = tr("jetzt", "now"),
+    dungeon = tr("Dungeon", "Dungeon"),
+    stepsOne = tr("%d Schritt", "%d step"),
+    leftOutCount = tr("Von dir ausgelassen (%d)", "Left out by you (%d)"),
+    bringAllBack = tr("Alle zurückholen", "Take all back"),
     pathEmpty = tr("Der Pfad ist leer.", "The path is empty."),
     -- UI round 2 (StepBar, MapLine, PathWindow)
     setWaypoint = tr("Wegpunkt setzen", "Set waypoint"),
@@ -89,25 +97,44 @@ NS.Labels = {
     goalPlace = tr("Ort aufsuchen", "Go to the place"),
     goalUnknown = tr("Ziel", "Objective"),
     -- path window
-    pathQuests = tr("%d Quests", "%d quests"),
-    offPathCount = tr("Nicht im Pfad (%d)", "Not in the path (%d)"),
+    offPathCount = tr("Weitere Quests, nicht im Pfad (%d)", "Other quests, not in the path (%d)"),
     bringBack = tr("Zurückholen", "Take back"),
     -- minimap path and tooltip lines
     showMiniMap = tr("Pfad auf der Minikarte", "Path on the minimap"),
     showTooltips = tr("Questzeilen in Tooltips", "Quest lines in tooltips"),
     -- step window (thread design)
-    levelBand = tr("Stufe %d bis %d", "Level %d to %d"),
-    xpLeft = tr("noch %s EP", "%s XP to go"),
-    xpGainMany = tr("die nächsten %d Schritte bringen %d %%", "the next %d steps bring %d%%"),
-    xpGainOne = tr("der nächste Schritt bringt %d %%", "the next step brings %d%%"),
+    levelNow = tr("Stufe %d, %d %%", "Level %d, %d%%"),
+    levelRange = tr("Stufen %d–%d", "Levels %d–%d"),
+    xpNow = tr("%s von %s EP, es fehlen %s", "%s of %s XP, %s missing"),
+    xpGainMany = tr("Geschätzt: die nächsten %d Schritte bringen %d %%", "Estimate: the next %d steps bring %d%%"),
+    xpGainOne = tr("Geschätzt: der nächste Schritt bringt %d %%", "Estimate: the next step brings %d%%"),
     forQuest = tr("%s für %s", "%s for %s"),
-    countOf = tr("%d von %d", "%d of %d"),
-    moreStepsMany = tr("%d weitere Schritte bis Stufe %d, %s", "%d more steps to level %d, %s"),
-    moreStepsOne = tr("%d weiterer Schritt bis Stufe %d, %s", "%d more step to level %d, %s"),
-    aboutMinutes = tr("etwa %d Minuten", "about %d minutes"),
-    aboutMinute = tr("etwa eine Minute", "about a minute"),
-    dropsFrom = tr("Droppt bei", "Drops from"),
-    targets = tr("Ziele", "Targets"),
+    stepsToLevelMany = tr("Geschätzt: %d Schritte bis Stufe %d, %s", "Estimate: %d steps to level %d, %s"),
+    stepsToLevelOne = tr("Geschätzt: %d Schritt bis Stufe %d, %s", "Estimate: %d step to level %d, %s"),
+    aboutMin = tr("etwa %d min", "about %d min"),
+    aboutHours = tr("etwa %d:%02d h", "about %d:%02d h"),
+    -- the card of the current step
+    flyVerb = tr("Fliegen nach", "Fly to"),
+    hearthVerb = tr("Ruhestein benutzen", "Use the hearthstone"),
+    zeppelinVerb = tr("Zeppelin nach", "Zeppelin to"),
+    shipVerb = tr("Schiff nach", "Ship to"),
+    grindUntil = tr("bis Stufe %d, etwa %d Gegner", "until level %d, about %d enemies"),
+    noPlace = tr("Ort unbekannt", "Place unknown"),
+    groupQuest = tr("Gruppenquest", "Group quest"),
+    dungeonQuest = tr("Dungeon-Quest", "Dungeon quest"),
+    logFull = tr("Questlog voll (%d/%d): erst abgeben oder abbrechen", "Quest log full (%d/%d): turn in or abandon first"),
+    otherTargets = tr("Weitere Ziele", "Other targets"),
+    afterCombat = tr("Ändert sich nach dem Kampf", "Changes after combat"),
+    -- the list and the menu of the step window
+    moreSteps = tr("Mehr Schritte", "More steps"),
+    fewerSteps = tr("Weniger Schritte", "Fewer steps"),
+    wholePath = tr("Ganzer Pfad", "Whole path"),
+    menu = tr("Menü", "Menu"),
+    density = tr("Umfang", "Amount shown"),
+    densityLong = tr("Umfang des Schrittfensters", "Amount in the step window"),
+    compact = tr("Kompakt", "Compact"),
+    standard = tr("Standard", "Standard"),
+    detailed = tr("Detailliert", "Detailed"),
     moreTargets = tr("+%d weitere", "+%d more"),
     chance = tr("%d %%", "%d%%"),
     -- group (partners from ZENIAL Community)
@@ -139,9 +166,12 @@ local REASONS = {
     skipped = tr("ausgelassen", "left out"),
     region = tr("außerhalb des Gebiets", "outside the region"),
     needs = tr("braucht die ausgelassene Quest %s", "needs the left-out quest %s"),
+    waits = tr("wartet auf %s", "waits for %s"),
     failed = tr("fehlgeschlagen: abbrechen und neu annehmen", "failed: abandon and accept it again"),
     skipStep = tr("Schritt ausgelassen: %s", "step left out: %s"),
     skipGrind = tr("ausgelassen", "left out"),
+    waitStep = tr("wartet auf ausgelassenen Schritt: %s", "waits for a left-out step: %s"),
+    logFull = tr("wartet, bis im Questlog Platz ist", "waits for room in the quest log"),
     nextRun = tr("beim nächsten Lauf", "on the next run"),
 }
 
@@ -193,6 +223,11 @@ local function zoneName(zone)
 end
 T.ZoneName = zoneName
 
+-- Verb of a step type (UI/StepView.lua V.Type).
+local VERBS = {accept = L.accept, turnin = L.turnin, kill = L.kill, collect = L.collect, use = L.use, talk = L.talk,
+    explore = L.explore}
+function T.Verb(kind) return VERBS[kind] or L.use end
+
 function T.StepTitle(step)
     local task = step.task
     if step.kind == "R" then
@@ -206,9 +241,8 @@ function T.StepTitle(step)
     elseif step.kind == "T" then
         return L.turnin .. ": " .. T.QuestName(step.quest)
     end
-    local verb = ({kill = L.kill, item = L.collect, object = L.use, use = L.use, explore = L.explore})[task.unit] or L.use
     local name = T.TargetName(task.target) or T.QuestName(step.quest)
-    local text = verb .. ": " .. name
+    local text = T.Verb(NS.View.Type(step)) .. ": " .. name
     if step.need and step.need > 1 then text = text .. string.format(" %d/%d", step.have or 0, step.need) end
     return text
 end
@@ -223,14 +257,7 @@ function T.StepParts(step)
     elseif step.kind == "T" then
         return L.turnin, T.QuestName(step.quest)
     end
-    local verb = ({kill = L.kill, item = L.collect, object = L.use, use = L.use, explore = L.explore})[task.unit] or L.use
-    return verb, T.TargetName(task.target) or T.QuestName(step.quest)
-end
-
--- Small line over the name on the current step's card: the verb, and for an objective "verb for quest".
-function T.StepLead(step, verb)
-    if verb and step.kind == "O" and step.quest then return string.format(L.forQuest, verb, T.QuestName(step.quest)) end
-    return verb or ""
+    return T.Verb(NS.View.Type(step)), T.TargetName(task.target) or T.QuestName(step.quest)
 end
 
 -- Second line: who (accept, turn in) or which quest (objectives).
@@ -248,10 +275,12 @@ end
 
 local function flightName(service)
     local data = NS.Quest.Data()
-    local rec = service and data and data.travel.nodes[service.node]
+    local rec = service and data and data.travel and data.travel.nodes[service.node]
     local name = dataName(rec) or (service and service.name) or "?"
     return (string.match(name, "^[^,]*"))
 end
+T.FlightName = flightName
+function T.InnName(inn) return inn and (inn.npc and T.TargetName({"n", inn.npc}) or inn.name) or "?" end
 
 -- Text of an event before a step (Route step.before), or nil for events that need no line.
 function T.EventText(ev)
@@ -298,12 +327,24 @@ function T.QuestGoals(qid)
 end
 
 -- Why a quest is not in the path ({quest, code, arg} of Route offPath).
+-- The path is empty only because the quest log has no place for the next accept: the text for it, else nil.
+function T.FullLog(route)
+    if not (route and route.deferred and #route.deferred > 0 and #route.steps == 0) then return nil end
+    return string.format(L.logFull, route.logUsed or 0, route.logMax or 0)
+end
+
 function T.ReasonText(off)
     local text = REASONS[off.code] or off.code
     if off.code == "level" then return string.format(text, off.arg or 0) end
     if off.code == "skipGrind" then return text end
+    if off.code == "waitStep" then
+        local qid, kind, obj = NS.Route.ParseKey(off.arg or "")
+        local world = NS.Quest.route and NS.Quest.route.world
+        local task = qid and world and world.FindTask and world:FindTask(qid, kind, obj)
+        return string.format(text, task and T.StepTitle({kind = kind, quest = qid, obj = obj, task = task}) or "?")
+    end
     if off.code == "skipStep" then return string.format(text, T.StepTitle({kind = off.task.kind, quest = off.quest, task = off.task})) end
-    if off.code == "needs" or off.code == "prereq" or off.code == "parent" or off.code == "excl" then
+    if off.code == "needs" or off.code == "waits" or off.code == "prereq" or off.code == "parent" or off.code == "excl" then
         return string.format(text, off.arg and T.QuestName(off.arg) or "?")
     end
     return text

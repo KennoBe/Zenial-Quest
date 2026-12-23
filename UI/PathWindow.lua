@@ -1,37 +1,52 @@
 local _, NS = ...
--- The path window: one shared window with the tabs "Pfad" (the steps by zone, what is left out) and "Einstellungen"
--- (UI/Settings.lua). The list is rebuilt from NS.Quest after every change while the window is open; the rows are
--- reused, nothing is created per refresh.
-local Q, L, Tx = NS.Quest, NS.Labels, NS.Texts
+-- The path window: one shared window with the tabs "Pfad" and "Einstellungen" (UI/Settings.lua). "Pfad" is the planning
+-- view: the region with what is done (counted) and what is expected (estimated), the steps in sections by zone or
+-- dungeon that fold, what the player left out with the way back, and the quests that are not in the path with the
+-- reason. Symbols and names of the steps are those of the step window (UI/StepView.lua). The list is rebuilt from
+-- NS.Quest after every change while the window is open; the rows are reused, nothing is created per refresh.
+local Q, L, Tx, V = NS.Quest, NS.Labels, NS.Texts, NS.View
 local Th, K, Window = NS.Theme, NS.Kit, NS.Window
 local UI = NS.UI or {}
 NS.UI = UI
 
-local HEAD_H, ZONE_H, STEP_H, EVENT_H, OFFHEAD_H, TEXT_H = 48, 26, 36, 18, 28, 24
-local BUTTON_W = 96
+local HEAD_H, SECTION_H, STEP_H, EVENT_H, PARTNER_H, OFF_H, TEXT_H = 78, 30, 24, 20, 38, 38, 24
+local NUM_X, ICON_X, TITLE_X, TIME_W = 6, 44, 60, 62   -- columns of a step: number, symbol, name, then detail and time
+local DETAIL_AT = 0.56                     -- the detail column starts at this part of the width
+local BUTTON_W = 110
+local OPEN_STEPS = 12                      -- sections are open until this many steps are shown, the later ones folded
 
 local view, pathPage
-local offOpen = false                      -- "Not in the path" is folded away until the player opens it
+local open = {}                            -- what the player folded or unfolded, by section
 
-local function clock(seconds)
-    seconds = math.max(0, math.floor(seconds + 0.5))
-    if seconds >= 3600 then return string.format("%d:%02d h", math.floor(seconds / 3600), math.floor(seconds % 3600 / 60)) end
-    return string.format("%d:%02d", math.floor(seconds / 60), seconds % 60)
-end
-
--- Verb as it is, the name after the first colon in blue (styling only, same as the step window).
-local function titleText(step)
-    local title = Tx.StepTitle(step)
-    local head, rest = string.match(title, "^(.-: )(.+)$")
-    if not head then return title end
-    return head .. "|cff" .. Th.PaletteHex("accentBlue") .. rest .. "|r"
-end
+-- Left out by the player himself: he can take it back.
+local MINE = {skipped = true, skipStep = true, skipGrind = true}
 
 local function mouseOver(frame)
     return type(frame.IsMouseOver) == "function" and frame:IsMouseOver()
 end
 
--- Head of the tab: zones of the section with the level band, then time, end level, steps and quests.
+local function span(seconds)
+    local minutes = math.floor((seconds or 0) / 60 + 0.5)
+    if minutes < 1 then return "" end
+    return minutes < 60 and string.format("+%d min", minutes) or string.format("+%d:%02d h", math.floor(minutes / 60), minutes % 60)
+end
+
+-- Quests of the section turned in, and all of them that belong to the path (those and the ones still in it).
+local function progress(route, steps)
+    local completed, seen, done, left = route.state and route.state.completed or {}, {}, 0, 0
+    for _, step in ipairs(steps) do
+        if step.quest and not seen[step.quest] then seen[step.quest] = true; left = left + 1 end
+    end
+    for _, key in ipairs(route.section and route.section.steps or {}) do
+        local qid = NS.Route.ParseKey(key)
+        if qid and not seen[qid] then
+            seen[qid] = true
+            if completed[qid] then done = done + 1 end
+        end
+    end
+    return done, done + left
+end
+
 local function headItem(route, steps)
     local section, names, seen = route.section, {}, {}
     for _, z in ipairs(section and section.zones or {}) do
@@ -39,26 +54,18 @@ local function headItem(route, steps)
         if name and not seen[name] then seen[name] = true; names[#names + 1] = name end
     end
     local band = ""
-    if section and section.from and section.to then
-        local from, to = math.floor(section.from), math.ceil(section.to)
-        band = from == to and tostring(from) or (from .. "–" .. to)
+    if section and section.from and section.to and section.to > 0 then
+        band = string.format(L.levelRange, math.max(1, math.floor(section.from)), math.floor(section.to))
     end
-    local quests, counted = 0, {}
-    for _, step in ipairs(steps) do
-        if step.quest and not counted[step.quest] then counted[step.quest] = true; quests = quests + 1 end
-    end
-    local meta = {}
-    if route.seconds then
-        local minutes = math.floor(route.seconds / 60 + 0.5)
-        meta[#meta + 1] = string.format(L.pathTime, math.floor(minutes / 60), minutes % 60)
-    end
-    if route.endLevel then meta[#meta + 1] = string.format(L.pathEnd, route.endLevel) end
-    meta[#meta + 1] = string.format(L.steps, #steps)
-    meta[#meta + 1] = string.format(L.pathQuests, quests)
-    return {kind = "head", text = table.concat(names, ", "), band = band, meta = table.concat(meta, "  ·  ")}
+    local done, total = progress(route, steps)
+    local last, forecast = steps[#steps], nil
+    local seconds, level = route.seconds or (last and last.at), route.endLevel or (last and last.level)
+    if seconds and level then forecast = string.format(L.pathForecast, V.About(seconds), math.floor(level))
+    elseif seconds then forecast = string.format(L.pathForecastTime, V.About(seconds)) end
+    return {kind = "head", text = table.concat(names, ", "), band = band, done = done, total = total, forecast = forecast}
 end
 
--- The flat list of the path tab: head, steps grouped by zone with their events, then the quests not in the path.
+-- The flat list of the path tab: head, sections with their steps and events, left out by the player, not in the path.
 local function items()
     local list = {}
     if not Q.route or (Q.status ~= "ready") then
@@ -68,35 +75,63 @@ local function items()
     end
     local steps = Q.Steps()
     if #steps == 0 then
-        list[1] = {kind = "text", text = L.pathEmpty}
+        list[1] = {kind = "text", text = Tx.FullLog(Q.route) or L.pathEmpty}
     else
         list[1] = headItem(Q.route, steps)
         local card = NS.Group.Card()                         -- one line, for elite, group and dungeon quests only
         if card then list[2] = {kind = "partners", card = card, step = steps[card.index]} end
     end
-    -- a step without a place stays in the zone before it; the zone header counts the steps up to the next change
-    local zone, zoneItem
+    -- sections: steps in a row in the same zone or dungeon; a step without a place stays in the one before it
+    local sections, current, times = {}, nil, {}
     for n, step in ipairs(steps) do
-        local z = step.site and step.site.zone
-        if z and z ~= zone then
-            zone = z
-            zoneItem = {kind = "zone", text = Tx.ZoneName(z) or "?", count = 0}
-            list[#list + 1] = zoneItem
+        local site = step.site
+        local dungeon = site and site.dungeon and site.dungeon ~= 0 and site.dungeon or nil
+        local place = dungeon or (site and site.zone)
+        if not current or (place and place ~= current.place) then
+            local id = tostring(place)
+            times[id] = (times[id] or 0) + 1
+            current = {place = place, dungeon = dungeon, key = id .. "#" .. times[id], first = n, last = n}
+            sections[#sections + 1] = current
         end
-        if zoneItem then zoneItem.count = zoneItem.count + 1 end
-        for _, ev in ipairs(step.before or {}) do
-            local text = Tx.EventText(ev)
-            if text then list[#list + 1] = {kind = "event", text = text} end
-        end
-        list[#list + 1] = {kind = "step", step = step, n = n}
+        current.last = n
     end
-    local off = Q.OffPath()
-    if #off > 0 then
-        list[#list + 1] = {kind = "offhead", text = string.format(L.offPathCount, #off), open = offOpen}
-        if offOpen then
-            for _, entry in ipairs(off) do list[#list + 1] = {kind = "off", off = entry} end
+    local shown = 0
+    for _, s in ipairs(sections) do
+        local from, last = s.first > 1 and steps[s.first - 1].at or 0, steps[s.last]
+        local isOpen = open[s.key]
+        if isOpen == nil then isOpen = shown < OPEN_STEPS end
+        local count = s.last - s.first + 1
+        local meta = string.format(count == 1 and L.stepsOne or L.steps, count)
+        if last.at and from and last.at - from >= 30 then meta = string.format(L.sectionMeta, meta, V.About(last.at - from)) end
+        if last.level then meta = string.format(L.sectionMeta, meta, string.format(L.sectionLevel, math.floor(last.level))) end
+        list[#list + 1] = {kind = "section", key = s.key, open = isOpen, glyph = s.dungeon and "dungeon" or nil,
+            text = s.place and Tx.ZoneName(s.place) or L.noPlace, meta = meta}
+        if isOpen then
+            shown = shown + count
+            for n = s.first, s.last do
+                local step = steps[n]
+                for _, ev in ipairs(step.before or {}) do
+                    local text = Tx.EventText(ev)
+                    if text then list[#list + 1] = {kind = "event", text = text, glyph = V.EventGlyph(ev), warn = ev.gap} end
+                end
+                list[#list + 1] = {kind = "step", step = step, n = n}
+            end
         end
     end
+    local mine, others = {}, {}
+    for _, off in ipairs(Q.OffPath()) do
+        local target = MINE[off.code] and mine or others
+        target[#target + 1] = off
+    end
+    local function group(key, label, entries, openFirst, action)
+        if #entries == 0 then return end
+        local isOpen = open[key]
+        if isOpen == nil then isOpen = openFirst end
+        list[#list + 1] = {kind = "section", key = key, open = isOpen, text = string.format(label, #entries), off = true, action = action}
+        if isOpen then for _, off in ipairs(entries) do list[#list + 1] = {kind = "off", off = off} end end
+    end
+    group("mine", L.leftOutCount, mine, true, #mine > 1 and function() Q.ResetSkips() end or nil)
+    group("others", L.offPathCount, others, false)
     return list
 end
 
@@ -106,32 +141,36 @@ local function put(fs, row, x, y, right)
     if right then fs:SetPoint("TOPRIGHT", row, "TOPRIGHT", -right, -y) end
 end
 
--- The leave-out button of a step shows only while the mouse is on the row; the time makes room for it.
+-- The leave-out button of a step shows only while the mouse is on the row; the detail and the time make room for it.
 local function showHover(row, over)
     if not row.hoverOnly then return end
-    row.button:SetShown(over); row.time:SetShown(not over)
+    row.button:SetShown(over); row.time:SetShown(not over); row.detail:SetShown(not over)
 end
 
 local function newRow(content)
     local row = CreateFrame("Button", nil, content)
     row:RegisterForClicks("LeftButtonUp", "RightButtonUp")
     Th.StyleRow(row)
-    row.num = K.Text(row, "", "body", "dim")
+    row.num = K.Text(row, "", "caption", "dim")
     row.title = K.Text(row, "", "body", "text")
     row.time = K.Text(row, "", "caption", "dim")
     row.detail = K.Text(row, "", "caption", "dim")
-    row.chevron = K.Icon(row, "chevronRight", 14, "goldDim")
-    for _, fs in ipairs({row.num, row.title, row.time, row.detail}) do fs:SetWordWrap(false); fs:SetJustifyH("LEFT"); fs:SetHeight(16) end
-    row.time:SetJustifyH("RIGHT"); row.time:SetHeight(14); row.detail:SetHeight(14)
-    row.button = Th.Button(row, "", BUTTON_W, 22, function()
-        if row.action then row.action() end
+    row.icon = K.Icon(row, "chevronRight", 14, "dim")
+    row.sep = row:CreateTexture(nil, "ARTWORK"); row.sep:SetHeight(1)
+    row.sep:SetPoint("TOPLEFT", row, "TOPLEFT", 0, 0); row.sep:SetPoint("TOPRIGHT", row, "TOPRIGHT", 0, 0)
+    Th.Tint(row.sep, "SetColorTexture", "line")
+    row.bar = K.ProgressBar(row, {width = 100, height = 6})
+    Th.Tint(row.bar.track, "SetColorTexture", "line")
+    for _, fs in ipairs({row.num, row.title, row.time, row.detail}) do fs:SetWordWrap(false); fs:SetJustifyH("LEFT"); fs:SetHeight(14) end
+    row.title:SetHeight(16); row.num:SetJustifyH("RIGHT"); row.time:SetJustifyH("RIGHT")
+    row.button = Th.Button(row, "", BUTTON_W, 20, function()
+        if row.action then row.action(row.button) end
     end, "secondary")
-    row.button:SetPoint("TOPRIGHT", row, "TOPRIGHT", -8, -6)
     row.button:HookScript("OnLeave", function() if not mouseOver(row) then showHover(row, false) end end)
     -- same as the step window: tooltip, click (quest log or waypoint, shift = chat link), right-click menu
     row:SetScript("OnClick", function(self, button)
         if self.toggle then
-            offOpen = not offOpen
+            open[self.toggle] = not self.isOpen
             if pathPage and pathPage.refresh then pathPage.refresh() end
         elseif button == "RightButton" then
             if self.step then UI.StepMenu(self, self.step) end
@@ -153,81 +192,128 @@ local function newRow(content)
     return row
 end
 
+local function style(fs, role, key, value)
+    Th.Font(fs, role, key); fs:SetText(value or ""); fs:Show()
+end
+
+local function icon(row, glyph, key, x, height, size)
+    V.SetGlyph(row.icon, glyph, key)
+    row.icon:SetSize(size or 14, size or 14)
+    row.icon:ClearAllPoints(); row.icon:SetPoint("CENTER", row, "TOPLEFT", x, -height / 2)
+    row.icon:Show()
+end
+
+local function button(row, label, y, action, shown)
+    row.button:ClearAllPoints(); row.button:SetPoint("TOPRIGHT", row, "TOPRIGHT", -8, -y)
+    row.button:SetText(label); row.button:SetWidth(BUTTON_W)
+    row.action = action
+    row.button:SetShown(shown)
+end
+
+local FILL = {}
+
+function FILL.text(row, item)
+    put(row.title, row, 12, 4, 12)
+    style(row.title, "body", "textSoft", item.text)
+    return TEXT_H, {flat = true}
+end
+
+-- The region: name and level range, then what is done (a bar, counted), then what is expected (words, "estimate").
+function FILL.head(row, item, width)
+    local choice = #Q.SectionChoices() > 0 or #Q.DungeonChoices() > 0
+    put(row.title, row, 12, 8, choice and BUTTON_W + 20 or 12)
+    style(row.title, "heading", "text", item.text .. (item.band ~= "" and "  |cff" .. Th.PaletteHex("dim") .. item.band .. "|r" or ""))
+    button(row, L.chooseZone, 6, function(self) UI.ZoneMenu(self) end, choice)
+    local done = string.format(L.pathDone, item.done, item.total)
+    row.bar:ClearAllPoints(); row.bar:SetPoint("TOPLEFT", row, "TOPLEFT", 12, -40)
+    row.bar:SetBarWidth(math.max(40, width - 24 - 190)); row.bar:SetValue(item.done, item.total); row.bar:Show()
+    row.time:ClearAllPoints(); row.time:SetPoint("TOPRIGHT", row, "TOPRIGHT", -12, -36); row.time:SetWidth(180)
+    style(row.time, "caption", "textSoft", done)
+    put(row.detail, row, 12, 54, 12)
+    style(row.detail, "caption", "dim", item.forecast)
+    return HEAD_H, {flat = true}
+end
+
+function FILL.partners(row, item)
+    row.qid, row.step = item.card.quest, item.step
+    icon(row, "group", "warning", 20, PARTNER_H)
+    put(row.title, row, 38, 4, 12)
+    style(row.title, "body", "text", Tx.QuestName(item.card.quest))
+    local names = {}
+    for i = 1, math.min(3, #item.card.partners) do names[i] = NS.Group.Line(item.card.partners[i]) end
+    put(row.detail, row, 38, 20, 12)
+    style(row.detail, "caption", "accentBlue", table.concat(names, "; "))
+    return PARTNER_H, {}
+end
+
+function FILL.section(row, item)
+    row.toggle, row.isOpen = item.key, item.open
+    row.sep:Show()
+    icon(row, item.open and "chevronDown" or "chevronRight", "dim", 14, SECTION_H, 12)
+    local right = item.action and BUTTON_W + 16 or 12
+    row.time:ClearAllPoints(); row.time:SetPoint("TOPRIGHT", row, "TOPRIGHT", -right, -8); row.time:SetWidth(230)
+    style(row.time, "caption", "dim", item.meta)
+    put(row.title, row, 26, 7, item.off and right or 248)
+    style(row.title, "body", item.off and "textSoft" or "text", item.text .. (item.glyph and "  |cff" .. Th.PaletteHex("warning") .. L.dungeon .. "|r" or ""))
+    if item.action then button(row, L.bringAllBack, 5, item.action, true) end
+    return SECTION_H, {}
+end
+
+function FILL.event(row, item)
+    icon(row, item.glyph, item.warn and "warning" or "dim", ICON_X, EVENT_H, 12)
+    put(row.title, row, TITLE_X, 2, 12)
+    style(row.title, "caption", item.warn and "warning" or "dim", item.text)
+    return EVENT_H, {still = true}
+end
+
+function FILL.step(row, item, width)
+    local step, now = item.step, item.n == 1
+    row.qid, row.step = step.quest, step
+    put(row.num, row, NUM_X, 5); row.num:SetWidth(24)
+    style(row.num, "caption", "dim", item.n)
+    icon(row, V.Type(step), now and "gold" or "textSoft", ICON_X, STEP_H)
+    local split = math.floor(width * DETAIL_AT)
+    local count = V.Count(step)
+    put(row.title, row, TITLE_X, 4, width - split + 8)
+    style(row.title, "body", now and "goldText" or (step.onTheWay and "dim" or "text"),
+        V.Title(step) .. (count and "  |cff" .. Th.PaletteHex("dim") .. count .. "|r" or ""))
+    local heavy = V.Heavy(step.quest)
+    local parts = {}
+    if heavy then parts[1] = heavy == "dungeon" and L.dungeonQuest or L.groupQuest end
+    parts[#parts + 1] = V.Detail(step)
+    if step.onTheWay then parts[#parts + 1] = L.onTheWay end
+    put(row.detail, row, split, 5, TIME_W + 12)
+    style(row.detail, "caption", heavy and "warning" or "dim", table.concat(parts, ", "))
+    row.time:ClearAllPoints(); row.time:SetPoint("TOPRIGHT", row, "TOPRIGHT", -10, -5); row.time:SetWidth(TIME_W)
+    style(row.time, "caption", now and "gold" or "dim", now and L.now or span(step.at))
+    button(row, L.skip, 2, function() Q.SkipStep(step.key) end, false)
+    row.hoverOnly = true
+    return STEP_H, {selected = now}
+end
+
+-- A quest that is not in the path: its name and why; what the player left out comes back with the button.
+function FILL.off(row, item)
+    local off = item.off
+    row.qid = off.quest
+    local mine = MINE[off.code]
+    put(row.title, row, 26, 4, mine and BUTTON_W + 20 or 12)
+    style(row.title, "body", "text", off.quest and Tx.QuestName(off.quest) or string.format(L.grind, off.arg))
+    local plain = off.code == "skipped"                       -- the head of the section says it already
+    if not plain then
+        put(row.detail, row, 26, 20, mine and BUTTON_W + 20 or 12)
+        style(row.detail, "caption", "dim", Tx.ReasonText(off))
+    end
+    if mine then button(row, L.bringBack, plain and 2 or 9, function() Q.Unskip(off.key or off.quest) end, true) end
+    return plain and STEP_H or OFF_H, {}
+end
+
 -- Fills a (reused) row for an item and returns its height.
 local function fill(row, item, width)
     row.qid, row.step, row.action, row.toggle, row.hoverOnly = nil, nil, nil, nil, false
-    row.num:SetText(""); row.detail:SetText(""); row.time:SetText(""); row.time:Show()
-    row.button:Hide(); row.chevron:Hide()
-    Th.Font(row.title, "body", "text"); Th.Font(row.detail, "caption", "dim")
-    local kind, height, flat, section, selected = item.kind, STEP_H, false, false, false
-    if kind == "text" then
-        flat, height = true, TEXT_H
-        put(row.title, row, 12, 4, 12)
-        row.title:SetText(item.text); Th.Font(row.title, "body", "textSoft")
-    elseif kind == "head" then
-        flat, height = true, HEAD_H
-        put(row.title, row, 12, 6, 70)
-        row.title:SetText(item.text); Th.Font(row.title, "heading", "text")
-        row.time:ClearAllPoints(); row.time:SetPoint("TOPRIGHT", row, "TOPRIGHT", -12, -4); row.time:SetWidth(60)
-        row.time:SetText(item.band); Th.Font(row.time, "heading", "gold"); row.time:SetHeight(18)
-        put(row.detail, row, 12, 26, 12)
-        row.detail:SetText(item.meta); Th.Font(row.detail, "caption", "textSoft")
-    elseif kind == "partners" then
-        row.qid, row.step = item.card.quest, item.step
-        put(row.title, row, 12, 4, 12)
-        row.title:SetText(Tx.QuestName(item.card.quest))
-        local names = {}
-        for i = 1, math.min(3, #item.card.partners) do names[i] = NS.Group.Line(item.card.partners[i]) end
-        put(row.detail, row, 12, 20, 12)
-        row.detail:SetText(table.concat(names, "; ")); Th.Font(row.detail, "caption", "accentBlue")
-    elseif kind == "zone" then
-        flat, section, height = true, true, ZONE_H
-        put(row.title, row, 12, 8, 80)
-        row.title:SetText(item.text); Th.Font(row.title, "body", "goldDim")
-        row.time:ClearAllPoints(); row.time:SetPoint("TOPRIGHT", row, "TOPRIGHT", -12, -9); row.time:SetWidth(70)
-        row.time:SetText(string.format(L.steps, item.count)); Th.Font(row.time, "caption", "dim"); row.time:SetHeight(14)
-    elseif kind == "event" then
-        flat, height = true, EVENT_H
-        put(row.title, row, 36, 1, 12)
-        row.title:SetText(item.text); Th.Font(row.title, "caption", "dim"); row.title:SetHeight(14)
-    elseif kind == "step" then
-        local step = item.step
-        row.qid, row.step = step.quest, step
-        selected = item.n == 1
-        put(row.num, row, 8, 4, nil); row.num:SetWidth(26); row.num:SetText(item.n); Th.Font(row.num, "body", "dim")
-        put(row.title, row, 36, 4, 70)
-        row.title:SetText(step.onTheWay and Tx.StepTitle(step) or titleText(step))
-        if step.onTheWay then Th.Font(row.title, "body", "dim") end
-        row.time:ClearAllPoints(); row.time:SetPoint("TOPRIGHT", row, "TOPRIGHT", -10, -6); row.time:SetWidth(56)
-        row.time:SetText(step.at and clock(step.at) or ""); Th.Font(row.time, "caption", "dim"); row.time:SetHeight(14)
-        local detail = Tx.StepDetail(step)
-        if step.onTheWay then detail = detail and (detail .. "  ·  " .. L.onTheWay) or L.onTheWay end
-        put(row.detail, row, 36, 20, 10)
-        row.detail:SetText(detail or ""); Th.Font(row.detail, "caption", "textSoft")
-        row.button:SetText(L.skip); row.button:SetWidth(BUTTON_W)
-        row.action = function() Q.SkipStep(step.key) end
-        row.hoverOnly = true
-    elseif kind == "offhead" then
-        height = OFFHEAD_H
-        row.toggle = true
-        row.chevron:ClearAllPoints(); row.chevron:SetPoint("TOPLEFT", row, "TOPLEFT", 10, -7)
-        Th.SetIcon(row.chevron, item.open and "chevronDown" or "chevronRight", "goldDim"); row.chevron:Show()
-        put(row.title, row, 32, 6, 12)
-        row.title:SetText(item.text); Th.Font(row.title, "body", "goldDim")
-    else                                            -- a quest that is not in the path
-        local off = item.off
-        row.qid = off.quest
-        put(row.title, row, 12, 4, BUTTON_W + 20)
-        row.title:SetText(off.quest and Tx.QuestName(off.quest) or string.format(L.grind, off.arg))
-        put(row.detail, row, 12, 20, 12)
-        row.detail:SetText(Tx.ReasonText(off))
-        if off.code == "skipped" or off.code == "skipStep" or off.code == "skipGrind" then
-            row.button:SetText(L.bringBack); row.button:SetWidth(BUTTON_W); row.button:Show()
-            row.action = function() Q.Unskip(off.key or off.quest) end
-        end
-    end
-    Th.UpdateRow(row, {flat = flat, section = section, selected = selected})
-    row:EnableMouse(not flat or row.toggle == true)
+    for _, part in ipairs({row.num, row.title, row.time, row.detail, row.icon, row.sep, row.bar, row.button}) do part:Hide() end
+    local height, look = FILL[item.kind](row, item, width)
+    Th.UpdateRow(row, {flat = look.flat, section = look.section, selected = look.selected})
+    row:EnableMouse(not (look.flat or look.still))
     row:SetHeight(height)
     row:SetWidth(width)
     return height

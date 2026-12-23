@@ -1,14 +1,16 @@
 local _, NS = ...
--- Target strip inside the card of the current step: one row per creature / NPC the next steps need (raid symbol, name,
--- drop chance, distance to the nearest place) and a row of squares for the use items of the quests of the next steps
--- and of the quests in the log that belong to the character's zone. A click on a
--- target row targets the unit and gives a wanted creature its raid mark; nothing is marked by hovering or by nameplates
+-- Target strip of the current step, in three groups: the square at the left of the card (the creature or NPC the title
+-- names), under the card's head the use items and the other targets of the same task (droppers with their chance, the
+-- creatures of the quest's other objectives with their count), and last one line that opens the further targets: weak
+-- droppers and what the next steps in the same zone need. A click on a target takes the unit into the target and gives
+-- a wanted creature its raid mark; nothing is marked by hovering or by nameplates
 -- (the owner's choice). The mark is the secure macro's own /tm line: addon code must not call SetRaidTarget in Forever
 -- (blocked action). The strip and its secure buttons hang on UIParent, never on the step window: a frame with a
 -- protected child anchored to it turns protected itself and the window could no longer change its height in combat.
--- The strip sits at a fixed offset from the window's top left (Strip.headerOffset, Strip.leftOffset, Strip.rightOffset,
--- set by the window), so it never has to move while the card around it changes. In combat nothing secure is touched;
--- changes wait for PLAYER_REGEN_ENABLED. The texts (distances) are no secure attributes and refresh in combat too.
+-- The strip sits at a fixed offset from the window's top left (Strip.SetFrame, called by the window), so it never has
+-- to move while the card around it changes. In combat nothing secure is touched; changes wait for
+-- PLAYER_REGEN_ENABLED, and a square that no longer fits the step turns invisible until then. Texts (distances,
+-- counts) are no secure attributes and refresh in combat too.
 local Q, Tx, A = NS.Quest, NS.Texts, NS.Adapter
 local Th, K = NS.Theme, NS.Kit
 local UI = NS.UI or {}
@@ -16,17 +18,18 @@ NS.UI = UI
 
 local tr = NS.Text
 local L = {
-    talk = tr("Ansprechen", "Talk to"),
     useItem = tr("Benutzen", "Use"),
 }
-local LB = NS.Labels
+local LB, V = NS.Labels, NS.View
 
-local MAX_TARGETS, MAX_ITEMS, SCAN_STEPS = 5, 3, 15   -- targets of the next steps in the same zone, not only one quest
-local MAX_DROPPERS = 3          -- creatures named for one collect objective
+local MAX_OWN, MAX_FURTHER = 5, 6                      -- targets of the task (with the square), further ones behind the line
+local MAX_ITEMS, SCAN_STEPS = 4, 15                   -- targets of the next steps in the same zone, not only one quest
+local MAX_DROPPERS = 3          -- creatures named at once for one collect objective, the others are further targets
 local ITEM_SCAN_STEPS = 15      -- quests whose use item is offered: those of the next steps, not only the current one
-local ROW_H, ROW_GAP, MORE_H = 24, 2, 14     -- target rows one under the other, the "+2" line under them
-local MODEL, EDGE_PAD, CHANCE_W, DIST_W = 22, 2, 36, 46   -- portrait, inner space, the two numbers at the right
-local SECTION_GAP, ITEM_SIZE, ITEM_GAP = 4, 30, 4
+local LEAD = 40                 -- the square in the card's head
+local ROW_H, LINE_H = 24, 20    -- a target row, the line that opens the further targets
+local MODEL, EDGE_PAD, INFO_W, DIST_W = 20, 2, 38, 48   -- portrait, inner space, the two numbers at the right
+local SECTION_GAP, ITEM_SIZE, ITEM_GAP = 4, 28, 4
 local DIM_BELOW = 0.15          -- a creature that drops the item this rarely is shown dimmed
 -- first target star, then circle, diamond, triangle, moon
 local MARKS = {1, 2, 3, 4, 5}
@@ -37,9 +40,11 @@ UI.ActionStrip = Strip
 local window                    -- the step window, set by Attach
 local strip                     -- the secure strip, built on the first apply with a window
 local targetButtons, itemButtons = {}, {}
-local wanted = {list = {}, byNpc = {}, more = {}}
+local leadButton                -- the square
+local wanted = {own = {}, further = {}, byNpc = {}}
 local items = {}                -- {id, icon}
 local appliedHeight = 0
+local frameSpec = {left = 12, top = 54, right = 12, rows = 56}   -- where the strip hangs, where its rows start
 local placedAt = {}                -- left, top, width of the last placement
 local pending = false
 local events
@@ -74,55 +79,65 @@ local function droppersOf(task)
     return out
 end
 
--- Up to three creatures / NPCs from the first steps, unique by npc id: the creature of a kill objective, the creatures
--- that drop the item of a collect objective (with their chance); the first step may also name an NPC to talk to.
--- The third value lists the droppers that did not fit.
+-- The targets of the current task (own) and further ones (further), unique by npc id. Own: the NPC or creature of the
+-- current step first (entry.lead when the card names it, it becomes the square), the best droppers of a collect step,
+-- the creatures of the other objectives of the same quest in the same zone. Further: the droppers that did not fit and
+-- the creatures of the next steps in the zone. Nothing while the way starts with a flight or another continent.
 local function collectTargets()
-    local list, byNpc, more = {}, {}, {}
+    local own, further, byNpc = {}, {}, {}
     local steps = Q.Steps()
-    local function add(npc, talk, step, yield)
-        if not npc or byNpc[npc] or #list >= MAX_TARGETS then return end
-        local entry = {npc = npc, talk = talk, step = step, yield = yield}
+    local first = steps[1]
+    local function add(list, limit, npc, step, fields)
+        if not npc or byNpc[npc] or #list >= limit then return nil end
+        local entry = fields or {}
+        entry.npc, entry.step, entry.name = npc, step, Tx.TargetName({"n", npc})
+        if not entry.name then return nil end
         list[#list + 1] = entry
         byNpc[npc] = entry
-        entry.name = Tx.TargetName({"n", npc})
+        return entry
     end
-    local zone = steps[1] and steps[1].site and steps[1].site.zone
+    if not first or first.lead or first.kind == "R" then return {own = own, further = further, byNpc = byNpc} end
+    local zone = first.site and first.site.zone
+    if first.kind == "A" or first.kind == "T" then
+        add(own, MAX_OWN, npcOf(first.site and first.site.who), first, {talk = true, lead = true})
+    end
+    local late = {}                                          -- droppers past the first three
     for i = 1, math.min(#steps, SCAN_STEPS) do
-        if #list >= MAX_TARGETS then break end
         local step = steps[i]
         local here = not (zone and step.site and step.site.zone and step.site.zone ~= zone)   -- the same zone only
         if (step.kind == "O" or step.kind == "G") and here then
+            local mine = i == 1 or (step.quest ~= nil and step.quest == first.quest and first.kind == "O")
+            local list, limit = mine and own or further, mine and MAX_OWN or MAX_FURTHER
             local target = step.task and step.task.target
             local npc = npcOf(target)
             if npc then
-                add(npc, nil, step)
+                add(list, limit, npc, step, {lead = i == 1, talk = V.Type(step) == "talk" or nil})
             elseif type(target) == "table" and target[1] == "i" then
-                local drops = droppersOf(step.task)
-                for n, d in ipairs(drops) do
-                    if n <= MAX_DROPPERS then add(d.id, nil, step, d.yield)
-                    elseif not byNpc[d.id] then more[#more + 1] = d.id end
+                for n, d in ipairs(droppersOf(step.task)) do
+                    if n <= MAX_DROPPERS then add(list, limit, d.id, step, {yield = d.yield})
+                    elseif mine then late[#late + 1] = {d = d, step = step} end
                 end
             end
-        elseif (step.kind == "A" or step.kind == "T") and i == 1 then
-            add(npcOf(step.site and step.site.who), true, step)
         end
     end
+    for _, l in ipairs(late) do add(further, MAX_FURTHER, l.d.id, l.step, {yield = l.d.yield}) end
     -- a creature keeps its mark while it stays in the list; new ones take the first free mark
-    local used = {}
-    for _, entry in ipairs(list) do
-        local old = not entry.talk and wanted.byNpc[entry.npc]
+    local used, all = {}, {}
+    for _, list in ipairs({own, further}) do
+        for _, entry in ipairs(list) do if not entry.talk then all[#all + 1] = entry end end
+    end
+    for _, entry in ipairs(all) do
+        local old = wanted.byNpc[entry.npc]
         if old and old.mark and not used[old.mark] then entry.mark = old.mark; used[old.mark] = true end
     end
-    for _, entry in ipairs(list) do
-        if not entry.talk and not entry.mark then
+    for _, entry in ipairs(all) do
+        if not entry.mark then
             for _, mark in ipairs(MARKS) do
                 if not used[mark] then entry.mark = mark; used[mark] = true; break end
             end
         end
     end
-    for i = #more, 1, -1 do if byNpc[more[i]] then table.remove(more, i) end end
-    return list, byNpc, more
+    return {own = own, further = further, byNpc = byNpc}
 end
 
 -- Item ids named by the first steps ({"i", id} as target).
@@ -227,18 +242,46 @@ local function itemIcon(id)
     return call(GetItemIcon, id) or (C_Item and call(C_Item.GetItemIconByID, id)) or select(5, itemInstant(id))
 end
 
+-- The use item the quest log names for a quest, nil when there is none.
+local function stepItemOf(qid)
+    local log = C_QuestLog
+    local shown = log and call(log.GetNumQuestLogEntries)
+    for index = 1, tonumber(shown) or 0 do
+        local info = call(log.GetInfo, index)
+        if type(info) == "table" and not info.isHeader and info.questID == qid then
+            local link = call(GetQuestLogSpecialItemInfo, index)
+            return type(link) == "string" and tonumber(link:match("item:(%d+)")) or nil
+        end
+    end
+    return nil
+end
+
+local function itemName(id)
+    local name = call(C_Item and C_Item.GetItemNameByID, id)
+    if type(name) == "string" and not A.Secret(name) and name ~= "" then return name end
+    return Tx.TargetName({"i", id})
+end
+
 local function collectItems()
     local list = {}
-    -- the path says "hearthstone" before the current step: the stone is the first button
+    -- the path says "hearthstone" now or before the current step: the stone is the first button
     local first = Q.Steps()[1]
+    if first and first.lead and first.lead.kind == "H" and A.HearthIn() then
+        list[1] = {id = A.HEARTHSTONE, icon = itemIcon(A.HEARTHSTONE), name = itemName(A.HEARTHSTONE)}
+    end
     for _, ev in ipairs(first and first.before or {}) do
-        if ev.e == "hearth" and A.HearthIn() then list[1] = {id = A.HEARTHSTONE, icon = itemIcon(A.HEARTHSTONE)}; break end
+        if ev.e == "hearth" and #list == 0 and A.HearthIn() then
+            list[1] = {id = A.HEARTHSTONE, icon = itemIcon(A.HEARTHSTONE), name = itemName(A.HEARTHSTONE)}
+        end
     end
     -- only items of quests that matter now: the quests of the next steps, then those of the zone; no other bag items
     local fromSteps = stepQuests()
     local named, fromLog = stepItems(), logItems(fromSteps)
     local ids, questOf = bagItemIds()
+    -- 0 the current task, 1 the next steps, 2 the zone
+    local current = first and first.quest and stepItemOf(first.quest)
     local function rank(id)
+        if id == current or (first and first.quest and questOf[id] == first.quest) then return 0 end
         if fromLog[id] then return fromLog[id] end
         if named[id] or (questOf[id] and fromSteps[questOf[id]]) then return 1 end
         return nil
@@ -253,7 +296,7 @@ local function collectItems()
     end)
     for _, id in ipairs(ranked) do
         if #list >= MAX_ITEMS then break end
-        list[#list + 1] = {id = id, icon = itemIcon(id)}
+        list[#list + 1] = {id = id, icon = itemIcon(id), name = itemName(id)}
     end
     return list
 end
@@ -334,7 +377,8 @@ local function entryYards(entry, world, px, py, continent)
     return best
 end
 
--- Distance texts of the shown target rows. Called about once a second by the step window, and after every layout.
+-- Distance texts of the shown target rows. Called about once a second by the step window, and after every layout. The
+-- square has none: the card shows its distance.
 function Strip.UpdateDistances()
     if not (strip and strip:IsShown()) then return end
     local world, px, py, continent = playerPlace()
@@ -346,20 +390,19 @@ function Strip.UpdateDistances()
     end
 end
 
+-- Chance or count at the right of a row: the drop chance, else how far the objective of the creature is.
+local function updateInfo(b)
+    local entry = b.entry
+    local text = ""
+    if entry.yield then text = string.format(LB.chance, math.floor(entry.yield * 100 + 0.5))
+    elseif not entry.talk then text = V.Count(entry.step) or "" end
+    b.info:SetText(text)
+end
+
 -- Icon of the item the quest log names for a quest (the quest's use item), nil when there is none.
 function Strip.QuestItemIcon(qid)
-    if not qid then return nil end
-    local log = C_QuestLog
-    local shown = log and call(log.GetNumQuestLogEntries)
-    for index = 1, tonumber(shown) or 0 do
-        local info = call(log.GetInfo, index)
-        if type(info) == "table" and not info.isHeader and info.questID == qid then
-            local link = call(GetQuestLogSpecialItemInfo, index)
-            local id = type(link) == "string" and tonumber(link:match("item:(%d+)"))
-            return id and itemIcon(id) or nil
-        end
-    end
-    return nil
+    local id = qid and stepItemOf(qid)
+    return id and itemIcon(id) or nil
 end
 
 -- ---------------------------------------------------------------------------------------------
@@ -373,7 +416,7 @@ local function showTooltip(button)
         if GameTooltip.SetItemByID then GameTooltip:SetItemByID(button.itemId) else GameTooltip:SetText(L.useItem) end
     else
         GameTooltip:SetText(button.targetName or "")
-        if button.step and GameTooltip.AddLine then GameTooltip:AddLine(Tx.StepTitle(button.step), .8, .8, .8) end
+        if button.step and GameTooltip.AddLine then GameTooltip:AddLine(Tx.StepTitle(button.step), Th.PaletteColor("textSoft")) end
     end
     GameTooltip:Show()
 end
@@ -400,7 +443,7 @@ local function hoverScripts(b)
     end)
 end
 
--- Portrait of a creature: the model when the client can show it, else a theme icon.
+-- Portrait of a creature: the model when the client can show it, else the symbol of the step.
 local function setPortrait(b, entry)
     if b.portraitOf == entry.npc then return end               -- the model is not loaded anew on every update
     b.portraitOf = entry.npc
@@ -408,7 +451,11 @@ local function setPortrait(b, entry)
     if not b.model and CreateFrame then
         local ok, model = pcall(CreateFrame, "PlayerModel", nil, b)
         if ok and model then
-            model:SetSize(MODEL, MODEL); model:SetPoint("LEFT", b, "LEFT", EDGE_PAD, 0)
+            if b == leadButton then
+                model:SetPoint("TOPLEFT", b, "TOPLEFT", 1, -1); model:SetSize(LEAD - 2, LEAD - 2)
+            else
+                model:SetSize(MODEL, MODEL); model:SetPoint("LEFT", b, "LEFT", EDGE_PAD, 0)
+            end
             if model.EnableMouse then model:EnableMouse(false) end
             b.model = model
         end
@@ -419,49 +466,76 @@ local function setPortrait(b, entry)
         b.model:Hide()
     end
     if not shown then
-        Th.SetIcon(b.icon, entry.talk and "quests" or "pvp", "gold")
+        V.SetGlyph(b.icon, V.Type(entry.step), "gold")
         b.icon:Show()
     end
 end
 
--- One target row: portrait, name, drop chance, distance.
-local function newTarget()
+local function secureButton()
     local b = CreateFrame("Button", nil, strip, "SecureActionButtonTemplate")
     -- both: the secure template acts on up or down depending on the ActionButtonUseKeyDown setting
     b:RegisterForClicks("AnyUp", "AnyDown")
-    b:SetHeight(ROW_H)
-    b.edge, b.fill = boxed(b, "line", "row", "BACKGROUND")
+    b:HookScript("OnHide", function(self) self.portraitOf = nil end)     -- the client may drop a hidden model: load it anew
+    return b
+end
+
+-- The square of the card: the creature or NPC the title names.
+local function newLead()
+    local b = secureButton()
+    b:SetSize(LEAD, LEAD)
+    b.edge, b.fill = boxed(b, "edge", "inset", "BACKGROUND")
     b.edge:SetAllPoints(); inset(b.fill, b, 1)
-    b.hover = b:CreateTexture(nil, "BORDER"); b.hover:SetAllPoints()
+    b.icon = b:CreateTexture(nil, "ARTWORK"); b.icon:SetSize(22, 22); b.icon:SetPoint("CENTER", b, "CENTER", 0, 0)
+    b.hover = b:CreateTexture(nil, "OVERLAY"); b.hover:SetAllPoints()
+    Th.Tint(b.hover, "SetColorTexture", "hover", .12); b.hover:Hide()
+    b:SetScript("OnEnter", function(self) self.hover:Show(); Th.Tint(self.edge, "SetColorTexture", "gold"); showTooltip(self) end)
+    b:SetScript("OnLeave", function(self)
+        self.hover:Hide(); Th.Tint(self.edge, "SetColorTexture", "edge")
+        if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
+    end)
+    return b
+end
+
+-- One target row: portrait, name, drop chance or count, distance.
+local function newTarget()
+    local b = secureButton()
+    b:SetHeight(ROW_H)
+    b.fill = b:CreateTexture(nil, "BACKGROUND"); b.fill:SetPoint("TOPLEFT", b, "TOPLEFT", 0, 0)
+    b.fill:SetPoint("BOTTOMRIGHT", b, "BOTTOMRIGHT", 0, 2)                  -- two pixels of air between the rows
+    Th.Tint(b.fill, "SetColorTexture", "panelRaised", .7)
+    b.hover = b:CreateTexture(nil, "BORDER"); b.hover:SetAllPoints(b.fill)
     Th.Tint(b.hover, "SetColorTexture", "hover", .09); b.hover:Hide()
     b.icon = b:CreateTexture(nil, "ARTWORK"); b.icon:SetSize(MODEL - 6, MODEL - 6)
-    b.icon:SetPoint("LEFT", b, "LEFT", EDGE_PAD + 3, 0)
+    b.icon:SetPoint("LEFT", b, "LEFT", EDGE_PAD + 3, 1)
     b.dist = K.Text(b, "", "caption", "dim")
     b.dist:SetSize(DIST_W, 14); b.dist:SetJustifyH("RIGHT"); b.dist:SetWordWrap(false)
-    b.dist:SetPoint("RIGHT", b, "RIGHT", -6, 0)
-    b:HookScript("OnHide", function(self) self.portraitOf = nil end)     -- the client may drop a hidden model: load it anew
-    b.chance = K.Text(b, "", "caption", "textSoft")
-    b.chance:SetSize(CHANCE_W, 14); b.chance:SetJustifyH("RIGHT"); b.chance:SetWordWrap(false)
-    b.chance:SetPoint("RIGHT", b.dist, "LEFT", -4, 0)
+    b.dist:SetPoint("RIGHT", b, "RIGHT", -6, 1)
+    b.info = K.Text(b, "", "caption", "text")
+    b.info:SetSize(INFO_W, 14); b.info:SetJustifyH("RIGHT"); b.info:SetWordWrap(false)
+    b.info:SetPoint("RIGHT", b.dist, "LEFT", -2, 0)
     b.name = K.Text(b, "", "body", "text")
-    b.name:SetHeight(14); b.name:SetJustifyH("LEFT"); b.name:SetWordWrap(false)
-    b.name:SetPoint("LEFT", b, "LEFT", EDGE_PAD + MODEL + 6, 0)
+    b.name:SetHeight(16); b.name:SetJustifyH("LEFT"); b.name:SetWordWrap(false)
+    b.name:SetPoint("LEFT", b, "LEFT", 26, 1)
     hoverScripts(b)
     return b
 end
 
--- One square for a usable item: icon, count, cooldown.
+-- A usable item: icon with count and cooldown; a single one is a row with its name, several are squares.
 local function newItem()
-    local b = CreateFrame("Button", nil, strip, "SecureActionButtonTemplate")
-    b:RegisterForClicks("AnyUp", "AnyDown")
+    local b = secureButton()
     b:SetSize(ITEM_SIZE, ITEM_SIZE)
-    b.edge = b:CreateTexture(nil, "BACKGROUND"); b.edge:SetAllPoints()
-    Th.Tint(b.edge, "SetColorTexture", "btnEdge")
-    b.hover = b:CreateTexture(nil, "BORDER"); b.hover:SetAllPoints()
-    Th.Tint(b.hover, "SetColorTexture", "hover", .09); b.hover:Hide()
-    b.icon = b:CreateTexture(nil, "ARTWORK"); inset(b.icon, b, 1)
+    b.fill = b:CreateTexture(nil, "BACKGROUND"); b.fill:SetAllPoints()
+    Th.Tint(b.fill, "SetColorTexture", "panelRaised", .7)
+    b.edge = b:CreateTexture(nil, "BORDER"); b.edge:SetPoint("LEFT", b, "LEFT", 0, 0); b.edge:SetSize(ITEM_SIZE, ITEM_SIZE)
+    Th.Tint(b.edge, "SetColorTexture", "goldDim")
+    b.icon = b:CreateTexture(nil, "ARTWORK"); inset(b.icon, b.edge, 1)
+    b.hover = b:CreateTexture(nil, "OVERLAY"); b.hover:SetAllPoints()
+    Th.Tint(b.hover, "SetColorTexture", "hover", .12); b.hover:Hide()
     b.count = K.Text(b, "", "caption", "text")
     b.count:SetPoint("BOTTOMRIGHT", b.icon, "BOTTOMRIGHT", -1, 1)
+    b.name = K.Text(b, "", "body", "text")
+    b.name:SetHeight(16); b.name:SetJustifyH("LEFT"); b.name:SetWordWrap(false)
+    b.name:SetPoint("LEFT", b, "LEFT", ITEM_SIZE + 8, 0); b.name:SetPoint("RIGHT", b, "RIGHT", -6, 0)
     local cd = CreateFrame("Cooldown", nil, b, "CooldownFrameTemplate")
     cd:SetAllPoints(b.icon)
     b.cooldown = cd
@@ -491,21 +565,25 @@ local function updateItemButton(b)
     end
 end
 
--- Fills a target tile from its entry (the secure attributes: out of combat only, apply() makes sure of it). The click
--- still sets the raid mark (macro); the tile shows the creature, not the symbol.
+-- Width of the strip's rows: the window without its margins.
+local function rowWidth()
+    local wide = window and call(window.GetWidth, window)
+    return (type(wide) == "number" and wide or 340) - frameSpec.left - frameSpec.right
+end
+
+-- Fills a target button from its entry (the secure attributes: out of combat only, apply() makes sure of it). The click
+-- still sets the raid mark (macro); the button shows the creature, not the symbol.
 local function fillTarget(b, entry)
     b.itemId, b.step, b.targetName, b.entry = nil, entry.step, entry.name, entry
     b:SetAttribute("type", "macro")
     b:SetAttribute("macrotext", targetMacro(entry))
     setPortrait(b, entry)
-    local chance = entry.yield and math.floor(entry.yield * 100 + 0.5)
-    b.chance:SetText(chance and string.format(LB.chance, chance) or "")
-    b.chance:SetShown(chance ~= nil)
-    b.name:SetPoint("RIGHT", chance and b.chance or b.dist, "LEFT", -4, 0)
-    b.name:SetText(entry.name)
+    if b == leadButton then return end
+    updateInfo(b)
+    b.name:SetWidth(math.max(40, rowWidth() - 26 - INFO_W - DIST_W - 14)); b.name:SetText(entry.name)
     b.dimmed = entry.yield ~= nil and entry.yield < DIM_BELOW
     Th.Tint(b.name, "SetTextColor", b.dimmed and "dim" or "text")
-    Th.Tint(b.chance, "SetTextColor", b.dimmed and "dim" or "textSoft")
+    Th.Tint(b.info, "SetTextColor", b.dimmed and "dim" or "text")
     b.dist:SetText("")
 end
 
@@ -517,13 +595,15 @@ function Strip.Place()
     local left, top = call(window.GetLeft, window), call(window.GetTop, window)
     local scale = (call(window.GetEffectiveScale, window) or 1) / (call(UIParent.GetEffectiveScale, UIParent) or 1)
     local wide = call(window.GetWidth, window)
-    local width = type(wide) == "number" and math.max(60, (wide - (Strip.leftOffset or 0) - (Strip.rightOffset or 0)) * scale) or nil
-    if left and top and placedAt.left == left and placedAt.top == top and placedAt.width == width and placedAt.scale == scale then return end
+    local width = type(wide) == "number" and math.max(60, (wide - frameSpec.left - frameSpec.right) * scale) or nil
+    if left and top and placedAt.left == left and placedAt.top == top and placedAt.width == width and placedAt.scale == scale
+        and placedAt.offset == frameSpec.top then return end
+    placedAt.offset = frameSpec.top
     placedAt.left, placedAt.top, placedAt.width, placedAt.scale = left, top, width, scale
     strip:ClearAllPoints()
     if left and top then
-        strip:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", left * scale + (Strip.leftOffset or 0) * scale,
-            top * scale - (Strip.headerOffset or 26) * scale)
+        strip:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", (left + frameSpec.left) * scale,
+            (top - frameSpec.top) * scale)
     else
         strip:SetPoint("CENTER", UIParent, "CENTER", 360, -40)
     end
@@ -540,88 +620,139 @@ local function setHeight(h)
     if UI.RefreshStepBar then pcall(UI.RefreshStepBar) end
 end
 
+-- Whether the further targets are open: the player's choice, else open in the detailed display only.
+local function isOpen()
+    local c = Q.db and Q.db.ui and Q.db.ui.stepWindow
+    if type(c) ~= "table" then return false end
+    if c.targetsOpen ~= nil then return c.targetsOpen == true end
+    return c.density == "detailed"
+end
+
 local function hideAll()
+    if leadButton then leadButton:Hide() end
     for _, b in ipairs(targetButtons) do b:Hide() end
     for _, b in ipairs(itemButtons) do b:Hide() end
-    strip.more:Hide()
+    strip.line:Hide()
     strip:Hide(); setHeight(0)
+end
+
+-- What is visible without touching anything secure: the whole strip goes with the window, and the square goes when the
+-- step under it has changed. Alpha only, so it works in combat.
+local function updateVisibility()
+    if not strip then return end
+    strip:SetAlpha(window and window:IsShown() and 1 or 0)
+    if leadButton then
+        local entry = wanted.own[1]
+        leadButton:SetAlpha(entry and entry.lead and leadButton.entry and leadButton.entry.npc == entry.npc and 1 or 0)
+    end
 end
 
 local function apply()
     if not (strip and window) then return end
+    updateVisibility()
     if inCombat() then pending = true; return end
     pending = false
-    local targets, list = {}, {}
     local showTargets = Q.status == "ready" and Q.db and Q.db.ui and Q.db.ui.targetsShown ~= false
-    local showItems = Q.status == "ready"
-    if showTargets then
-        for _, entry in ipairs(wanted.list) do if entry.name then targets[#targets + 1] = entry end end
-    end
-    if showItems then list = items end
+    local own, more = showTargets and wanted.own or {}, showTargets and wanted.further or {}
+    local list = Q.status == "ready" and items or {}
     local windowShown = window.IsShown and window:IsShown()
-    if (#targets == 0 and #list == 0) or not windowShown then hideAll(); return end
+    if (#own == 0 and #more == 0 and #list == 0) or not windowShown then hideAll(); return end
 
-    -- the target rows one under the other, "+2" under them when droppers did not fit, then a line of item squares
-    local y = 0
-    for i, entry in ipairs(targets) do
-        local b = targetButtons[i] or newTarget(); targetButtons[i] = b
+    -- the square in the card's head
+    local first = own[1] and own[1].lead and own[1] or nil
+    if first then
+        if not leadButton then leadButton = newLead(); leadButton:SetPoint("TOPLEFT", strip, "TOPLEFT", 0, 0) end
+        fillTarget(leadButton, first)
+        leadButton:Show()
+    elseif leadButton then
+        leadButton.entry = nil
+        leadButton:Hide()
+    end
+    -- under the head: use items, the other targets of the task, the line for the further ones
+    local y = frameSpec.rows
+    local top = y
+    for i, it in ipairs(list) do
+        local b = itemButtons[i] or newItem(); itemButtons[i] = b
+        b.itemId, b.step, b.targetName, b.entry = it.id, nil, nil, nil
+        b:SetAttribute("type", "item")
+        b:SetAttribute("item", "item:" .. it.id)
+        if it.icon then b.icon:SetTexture(it.icon); b.icon:SetVertexColor(1, 1, 1) end
+        updateItemButton(b)
+        b:ClearAllPoints(); b:SetPoint("TOPLEFT", strip, "TOPLEFT", (i - 1) * (ITEM_SIZE + ITEM_GAP), -y)
+        local wide = #list == 1 and it.name ~= nil
+        if wide then b:SetPoint("TOPRIGHT", strip, "TOPRIGHT", 0, -y) else b:SetWidth(ITEM_SIZE) end
+        b.name:SetText(wide and it.name or ""); b.name:SetShown(wide)
+        b:Show()
+    end
+    if #list > 0 then y = y + ITEM_SIZE + SECTION_GAP end
+    for i = #list + 1, #itemButtons do itemButtons[i]:Hide() end
+    local used = 0
+    local function row(entry)
+        used = used + 1
+        local b = targetButtons[used] or newTarget(); targetButtons[used] = b
         fillTarget(b, entry)
         b:ClearAllPoints()
         b:SetPoint("TOPLEFT", strip, "TOPLEFT", 0, -y); b:SetPoint("TOPRIGHT", strip, "TOPRIGHT", 0, -y)
         b:Show()
-        y = y + ROW_H + (i < #targets and ROW_GAP or 0)
+        y = y + ROW_H
     end
-    for i = #targets + 1, #targetButtons do targetButtons[i]:Hide() end
-    local more = showTargets and wanted.more or {}
-    if #targets > 0 and #more > 0 then
-        strip.more.text:SetText(string.format(LB.moreTargets, #more))
-        strip.more:ClearAllPoints(); strip.more:SetPoint("TOPLEFT", strip, "TOPLEFT", 0, -(y + 1))
-        strip.more:Show()
-        y = y + 1 + MORE_H
+    for i = first and 2 or 1, #own do row(own[i]) end
+    local open = isOpen()
+    if #more > 0 then
+        local names = {}
+        for i, entry in ipairs(more) do names[i] = entry.name end
+        strip.line.label:SetText(LB.otherTargets .. " (" .. #more .. ")")
+        local wide = strip.line.label:GetStringWidth() or 0
+        strip.line.label:SetWidth(math.ceil(wide > 0 and wide or 110) + 2)
+        strip.line.names:SetText(open and "" or table.concat(names, ", "))
+        Th.SetIcon(strip.line.chevron, open and "chevronDown" or "chevronRight", "dim")
+        strip.line:ClearAllPoints()
+        strip.line:SetPoint("TOPLEFT", strip, "TOPLEFT", 0, -y); strip.line:SetPoint("TOPRIGHT", strip, "TOPRIGHT", 0, -y)
+        strip.line:Show()
+        y = y + LINE_H
+        for i = 1, open and #more or 0 do row(more[i]) end
     else
-        strip.more:Hide()
+        strip.line:Hide()
     end
-    if #list > 0 then
-        if y > 0 then y = y + SECTION_GAP end
-        for i, it in ipairs(list) do
-            local b = itemButtons[i] or newItem(); itemButtons[i] = b
-            b.itemId, b.step, b.targetName, b.entry = it.id, nil, nil, nil
-            b:SetAttribute("type", "item")
-            b:SetAttribute("item", "item:" .. it.id)
-            if it.icon then b.icon:SetTexture(it.icon); b.icon:SetVertexColor(1, 1, 1) end
-            updateItemButton(b)
-            b:ClearAllPoints(); b:SetPoint("TOPLEFT", strip, "TOPLEFT", (i - 1) * (ITEM_SIZE + ITEM_GAP), -y)
-            b:Show()
-        end
-        y = y + ITEM_SIZE
-    end
-    for i = #list + 1, #itemButtons do itemButtons[i]:Hide() end
-    strip:SetHeight(y)
+    for i = used + 1, #targetButtons do targetButtons[i]:Hide() end
+    strip:SetHeight(math.max(LEAD, y))
     placedAt.left = nil                                      -- the size changed: place again
     Strip.Place()
+    strip.line.names:SetWidth(math.max(1, rowWidth() - 26 - (strip.line.label:GetWidth() or 0) - 14))
     strip:Show()
+    updateVisibility()
     Strip.UpdateDistances()
-    setHeight(y)
+    setHeight(y - top)
 end
 
 local function build()
     strip = CreateFrame("Frame", "ZenialQuestActionStrip", UIParent)
     strip:SetSize(60, 10)
     strip:Hide()
-    -- "+2 more": the names in the tooltip (a plain frame, no secure part)
-    strip.more = CreateFrame("Frame", nil, strip)
-    strip.more:SetSize(120, MORE_H)
-    strip.more:EnableMouse(true)
-    strip.more.text = K.Text(strip.more, "", "caption", "dim")
-    strip.more.text:SetAllPoints(); strip.more.text:SetJustifyH("LEFT"); strip.more.text:SetWordWrap(false)
-    strip.more:SetScript("OnEnter", function(self)
+    -- the line that opens the further targets (no secure button)
+    local line = CreateFrame("Button", nil, strip)
+    strip.line = line
+    line:SetHeight(LINE_H)
+    line.chevron = K.Icon(line, "chevronRight", 12, "dim"); line.chevron:SetPoint("LEFT", line, "LEFT", 6, 0)
+    line.label = K.Text(line, "", "caption", "textSoft")
+    line.label:SetPoint("LEFT", line, "LEFT", 26, 0); line.label:SetHeight(14); line.label:SetWordWrap(false)
+    line.names = K.Text(line, "", "caption", "dim")
+    line.names:SetPoint("LEFT", line.label, "RIGHT", 8, 0)
+    line.names:SetHeight(14); line.names:SetJustifyH("LEFT"); line.names:SetWordWrap(false)
+    line:SetScript("OnClick", function() Strip.SetExpanded(not isOpen()) end)
+    line:SetScript("OnEnter", function(self)
+        Th.Tint(self.label, "SetTextColor", "text")
         if not (GameTooltip and GameTooltip.SetOwner) then return end
         GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-        for _, id in ipairs(wanted.more) do GameTooltip:AddLine(Tx.TargetName({"n", id}) or ("#" .. id), 1, 1, 1) end
+        for _, entry in ipairs(wanted.further) do GameTooltip:AddLine(entry.name, Th.PaletteColor("text")) end
+        if inCombat() then GameTooltip:AddLine(LB.afterCombat, Th.PaletteColor("warning")) end
         GameTooltip:Show()
     end)
-    strip.more:SetScript("OnLeave", function() if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end end)
-    strip.more:Hide()
+    line:SetScript("OnLeave", function(self)
+        Th.Tint(self.label, "SetTextColor", "textSoft")
+        if GameTooltip and GameTooltip.Hide then GameTooltip:Hide() end
+    end)
+    line:Hide()
     if window.HookScript then
         window:HookScript("OnShow", function() apply() end)
         window:HookScript("OnHide", function() apply() end)
@@ -639,17 +770,54 @@ function Strip.Attach(parent)
     Strip.Refresh()
 end
 
+-- Height of what stands under the card's head (items, rows, the line); the square is not part of it.
 function Strip.Height() return appliedHeight end
+
+-- Whether the square shows the creature of the current step now.
+function Strip.HasLead() return leadButton ~= nil and leadButton:IsShown() and leadButton:GetAlpha() > 0 and strip:IsShown() end
+
+-- Whether a shown row stands for the objective of this quest (its count is on the row then).
+function Strip.Covers(qid, obj)
+    if not (strip and strip:IsShown()) then return false end
+    for _, b in ipairs(targetButtons) do
+        local step = b:IsShown() and b.entry and not b.entry.yield and b.entry.step
+        if step and step.quest == qid and step.obj == obj then return true end
+    end
+    return false
+end
+
+-- Where the strip hangs: offsets from the window's edges, and where its rows start under its own top. Out of combat
+-- only; the window keeps its card head as it is while fighting.
+function Strip.SetFrame(left, top, right, rows)
+    if frameSpec.left == left and frameSpec.top == top and frameSpec.right == right and frameSpec.rows == rows then return end
+    if inCombat() then return end
+    frameSpec.left, frameSpec.top, frameSpec.right, frameSpec.rows = left, top, right, rows
+    apply()
+end
+
+function Strip.SetExpanded(open)
+    local ui = Q.db.ui
+    if type(ui.stepWindow) ~= "table" then ui.stepWindow = {} end
+    ui.stepWindow.targetsOpen = open and true or false
+    apply()
+end
 
 function Strip.Refresh()
     if Q.status == "ready" and Q.Current() then
-        wanted.list, wanted.byNpc, wanted.more = collectTargets()
+        wanted = collectTargets()
         items = collectItems()
     else
-        wanted.list, wanted.byNpc, wanted.more = {}, {}, {}
+        wanted = {own = {}, further = {}, byNpc = {}}
         items = {}
     end
     apply()
+    for _, b in ipairs(targetButtons) do                     -- counts are texts: also in combat
+        if b:IsShown() and b.entry then
+            local now = wanted.byNpc[b.entry.npc]
+            if now and now.step.key == b.entry.step.key then b.entry.step = now.step end
+            updateInfo(b)
+        end
+    end
 end
 
 local function onEvent(_, event)
@@ -674,5 +842,3 @@ for _, name in ipairs({"GROUP_ROSTER_UPDATE", "PARTY_LEADER_CHANGED",
     pcall(events.RegisterEvent, events, name)
 end
 events:SetScript("OnEvent", onEvent)
-
-Q.OnChange(function() Strip.Refresh() end)

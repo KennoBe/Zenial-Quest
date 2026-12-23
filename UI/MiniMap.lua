@@ -157,7 +157,7 @@ local function refresh(force)
     -- the next steps: offset on the minimap; a step on another continent or without a site breaks the chain
     local nodes, counted, chain = {}, 0, true
     for _, step in ipairs(Q.Steps()) do
-        if step.site then
+        if step.site or step.lead then
             counted = counted + 1
             if counted > MAX_STEPS then break end
             local distance, bearing = locate(step)
@@ -166,7 +166,7 @@ local function refresh(force)
                 local isCurrent = step == current
                 if within or isCurrent then
                     nodes[#nodes + 1] = {x = x, y = y, current = isCurrent, within = within, joined = chain}
-                    chain = within or false
+                    chain = within and not step.lead or false      -- no line runs along a flight
                 else
                     chain = false
                 end

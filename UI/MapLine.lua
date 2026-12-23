@@ -71,10 +71,11 @@ local function showTip(pin)
     local tip = _G.GameTooltip
     local members = pin.steps
     if not members or not tip then return end
-    if #members == 1 then return UI().StepTooltip(pin, members[1].step) end
+    if #members == 1 and not members[1].lead then return UI().StepTooltip(pin, members[1].step) end
     tip:SetOwner(pin, "ANCHOR_RIGHT")
     for _, m in ipairs(members) do
-        tip:AddLine(m.n .. ". " .. T.StepTitle(m.step), Theme.PaletteColor("text"))
+        local view = m.lead and NS.View.Card(m.step)
+        tip:AddLine(view and (view.verb .. " " .. view.title) or (m.n .. ". " .. T.StepTitle(m.step)), Theme.PaletteColor("text"))
     end
     tip:Show()
 end
@@ -182,14 +183,22 @@ end
 -- step that follows one on another map: no line runs across it.
 local function collect(shown, data)
     local items, count, gap = {}, 0, false
+    local function place(site)
+        local zone = data.zones[site.zone]
+        if zone and zone.m and site.zx and site.zy then return project(zone.m, site.zx / 100, site.zy / 100, shown) end
+    end
     for n, step in ipairs(Q.Steps()) do
+        if n == 1 and step.lead then                    -- the way starts with a flight, a ship or the hearthstone
+            local x, y
+            if step.lead.site then x, y = place(step.lead.site) end
+            if x then items[1] = {step = step, n = n, x = x, y = y, lead = true} end
+            gap = true                                  -- no line runs along a flight
+        end
         local site = step.site
         if site then
             count = count + 1
             if count > MAX_POINTS then break end
-            local zone = data.zones[site.zone]
-            local x, y
-            if zone and zone.m then x, y = project(zone.m, site.zx / 100, site.zy / 100, shown) end
+            local x, y = place(site)
             if x then
                 items[#items + 1] = {step = step, n = n, x = x, y = y, gap = gap}
                 gap = false
@@ -247,17 +256,18 @@ local function refresh()
     for index, g in ipairs(groups) do
         local pin = pins[index] or newPin(index)
         local first, last = g.steps[1].n, g.steps[1].n
-        local isCurrent = false
+        local isCurrent, onlyLead = false, true
         for _, member in ipairs(g.steps) do
             first, last = math.min(first, member.n), math.max(last, member.n)
-            if member.step == current then isCurrent = true end
+            if member.step == current and (member.lead or not current.lead) then isCurrent = true end
+            if not member.lead then onlyLead = false end
         end
         local label = first == last and tostring(first) or (first .. "–" .. last)
         pin:SetScale(pinScale)
         pin:SetSize(first == last and PIN or math.max(PIN, #(first .. "" .. last) * 6 + 8), PIN)
         Theme.Tint(pin.dot, "SetVertexColor", isCurrent and "gold" or "panel")
         Theme.Tint(pin.label, "SetTextColor", isCurrent and "primaryText" or "goldText")
-        pin.label:SetText(label)
+        pin.label:SetText(onlyLead and "" or label)             -- the way there has no number of its own
         pin.steps = g.steps
         pin:ClearAllPoints()
         -- offsets count in the pin's own (scaled) units

@@ -5,7 +5,7 @@ local Q, L, Form = NS.Quest, NS.Labels, NS.Form
 local UI = NS.UI or {}
 NS.UI = UI
 
-local DEFAULT = {goal = "schnell", dungeons = false, elite = false, classQuests = true, stepBarShown = true, mapLineShown = true, miniMapShown = true, tooltipLines = true, targetsShown = true,
+local DEFAULT = {density = "standard", goal = "schnell", dungeons = false, elite = false, classQuests = true, stepBarShown = true, mapLineShown = true, miniMapShown = true, tooltipLines = true, targetsShown = true,
     markTargets = true, arrowShown = true, autoAccept = false, autoTurnIn = false,
     measureGrind = false, groupHints = false, hideInstances = true}
 
@@ -18,6 +18,7 @@ local function context()
         tr = function(value) return value end,
         default = function(key) return DEFAULT[key] end,
         read = function(key)
+            if key == "density" then return UI.Density() end
             if UI_KEYS[key] then
                 if DEFAULT[key] == false then return Q.db.ui[key] == true end      -- off unless switched on
                 return Q.db.ui[key] ~= false
@@ -25,7 +26,9 @@ local function context()
             return Q.Option(key)
         end,
         write = function(key, value)
-            if key == "stepBarShown" then
+            if key == "density" then
+                UI.SetDensity(value)
+            elseif key == "stepBarShown" then
                 if UI.SetStepBarShown then UI.SetStepBarShown(value) else Q.db.ui.stepBarShown = value end
             elseif key == "groupHints" then
                 NS.Group.SetShown(value)
@@ -69,6 +72,7 @@ function UI.BuildSettings(page, view)
     form:Buttons({{text = L.resetSkips, onClick = function() Q.ResetSkips() end}})
     -- what is shown
     form:Card(L.cardDisplay)
+    form:Segment({key = "density", label = L.densityLong, options = {{"compact", L.compact}, {"standard", L.standard}, {"detailed", L.detailed}}})
     form:Toggle({key = "stepBarShown", label = L.showStepBar})
     form:Toggle({key = "hideInstances", label = L.hideInstances})
     form:Toggle({key = "mapLineShown", label = L.showMapLine})

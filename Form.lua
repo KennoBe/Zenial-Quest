@@ -106,8 +106,16 @@ end
 
 -- Width of a select field and of a slider: the full size in every form wide enough for it (the label keeps
 -- LABEL_MIN), narrower in a small host, never below SELECT_MIN / SLIDER_MIN.
-local function selectWidth(row) return math.max(SELECT_MIN, math.min(SELECT_W, row.inner - GAP - LABEL_MIN)) end
-local function sliderWidth(row) return math.max(SLIDER_MIN, math.min(SLIDER_W, row.inner - row.valueWidth - 8 - GAP - LABEL_MIN)) end
+local function selectWidth(row) return row.stacked and row.inner or math.max(SELECT_MIN, math.min(SELECT_W, row.inner - GAP - LABEL_MIN)) end
+local function sliderWidth(row) return row.stacked and row.inner - row.valueWidth - 8 or math.max(SLIDER_MIN, math.min(SLIDER_W, row.inner - row.valueWidth - 8 - GAP - LABEL_MIN)) end
+
+-- With ctx.stackBelow = <width> a form whose rows are narrower than that puts select fields, sliders and input
+-- fields below their label, over the whole width. Without it nothing changes. inset = distance from the right.
+local function pointControl(row, control, inset, y)
+    control:ClearAllPoints()
+    if row.stacked then control:SetPoint("TOPRIGHT", row.frame, "TOPRIGHT", -inset, -((row.stackY or ROW) + y))
+    else control:SetPoint("TOPRIGHT", row.frame, "TOPRIGHT", -(inset + row.shift), -(4 + y)) end
+end
 
 local function keyOf(spec)
     if type(spec.key) == "function" then return spec.key() end
@@ -460,10 +468,11 @@ local function fitRow(self, row)
         row.buttonWidth = width
         row.shift = width + BUTTON_GAP
     end
+    row.stacked = row.stackable and self.ctx.stackBelow ~= nil and row.inner < self.ctx.stackBelow or false
     if row.place then row.place() end
     if row.label then
         local reserve = 0
-        if row.span > 0 then reserve = row.span + GAP + row.shift
+        if row.span > 0 and not row.stacked then reserve = row.span + GAP + row.shift
         elseif button then reserve = row.buttonWidth + GAP end
         local width = math.max(40, row.inner - row.labelX - reserve)
         row.label:SetWidth(width); row.desc:SetWidth(width)
@@ -494,6 +503,11 @@ local function labelsBottom(row)
 end
 
 local function plainHeight(row)
+    if row.stacked then
+        row.stackY = labelsBottom(row) + 5
+        row.place()
+        return row.stackY + SELECT_H + 8
+    end
     return math.max(row.hasDesc and ROW_DESC or ROW, labelsBottom(row) + (row.hasDesc and 6 or 8))
 end
 
@@ -530,7 +544,7 @@ function Form:Slider(spec)
     local T = theme()
     local row = addRow(self, "Slider", spec)
     local valueWidth = (spec.labels or spec.suffix or type(spec.format) == "function") and VALUE_W_WIDE or VALUE_W
-    row.valueWidth = valueWidth
+    row.valueWidth, row.stackable = valueWidth, true
     addLabels(self, row, 0, row.inner - SLIDER_W - valueWidth - 8 - GAP)
     row.span = SLIDER_W + valueWidth + 8
     local slider = CreateFrame("Slider", nil, row.frame)
@@ -555,8 +569,8 @@ function Form:Slider(spec)
     row.place = function()
         local width = sliderWidth(row)
         slider:SetWidth(width); row.span = width + valueWidth + 8
-        slider:ClearAllPoints(); slider:SetPoint("TOPRIGHT", row.frame, "TOPRIGHT", -(valueWidth + 8 + row.shift), -9)
-        valueText:ClearAllPoints(); valueText:SetPoint("TOPRIGHT", row.frame, "TOPRIGHT", -row.shift, -10)
+        pointControl(row, slider, valueWidth + 8, 5)
+        pointControl(row, valueText, 0, 6)
     end
     row.place()
     addRowButton(self, row)
@@ -786,8 +800,9 @@ function Form:Select(spec)
     row.place = function()
         local width = selectWidth(row)
         button:SetWidth(width); row.span = width
-        button:ClearAllPoints(); button:SetPoint("TOPRIGHT", row.frame, "TOPRIGHT", -row.shift, -4)
+        pointControl(row, button, 0, 0)
     end
+    row.stackable = true
     row.place()
     addRowButton(self, row)
     attachTip(self, row, row.frame)
@@ -1086,7 +1101,11 @@ function Form:Input(spec)
     local edit = newEdit(row, false, width, INPUT_H)
     if spec.maxLetters and edit.SetMaxLetters then edit:SetMaxLetters(spec.maxLetters) end
     row.control = edit
-    row.place = function() edit:ClearAllPoints(); edit:SetPoint("TOPRIGHT", row.frame, "TOPRIGHT", -row.shift, -5) end
+    row.stackable = true
+    row.place = function()
+        edit:SetWidth(row.stacked and row.inner or width)
+        pointControl(row, edit, 0, 1)
+    end
     row.place()
     addRowButton(self, row)
     local function commit(box)

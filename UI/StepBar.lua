@@ -711,8 +711,12 @@ local function fillCard(frame, r, width)
     R.Portrait(cur.square, view.npc, cur.glyph, G.square - 2)
     cur.square:ClearAllPoints(); cur.square:SetPoint("TOPLEFT", cur, "TOPLEFT", PAD, -y0)
     cur.mark:ClearAllPoints(); cur.mark:SetPoint("TOPLEFT", cur, "TOPLEFT", 1, -y0)
+    local leadRight = view.site and G.way + PAD + 6 or PAD
     frame.lead:SetText(view.forQuest and string.format(L.forQuest, view.verb, view.forQuest) or view.verb)
-    put(frame.lead, cur, G.textX, y0 - 2, view.site and G.way + PAD + 6 or PAD)
+    if view.forQuest and textWidth(frame.lead) > width - G.textX - leadRight then
+        frame.lead:SetText(view.verb)                            -- the whole quest name does not fit: the action alone, the name is in the tooltip
+    end
+    put(frame.lead, cur, G.textX, y0 - 2, leadRight)
     local lines = r.titleLines
     frame.title:SetWordWrap(lines > 1)
     if frame.title.SetMaxLines then frame.title:SetMaxLines(lines) end

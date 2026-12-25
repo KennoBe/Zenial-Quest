@@ -814,6 +814,41 @@ local public = type(_G.ZenialQuest) == "table" and _G.ZenialQuest or {}
 _G.ZenialQuest = public
 function public.StepWindowShown() return bar ~= nil and bar:IsVisible() and bar.step ~= nil end
 
+-- Map id of the game and position 0..1 of a site, nothing without one.
+local function pointOf(site)
+    local mapID = site and A.MapOfZone(Q.Data(), site.zone)
+    if mapID and site.zx and site.zy then return mapID, site.zx / 100, site.zy / 100 end
+end
+
+-- The path as plain values, read by ZENIAL Community for the Companion: {now = entry, next = {entry, ...}}, at most `count`
+-- coming steps. nil without a path and where the step window is out of place (instances); the switch that hides the window
+-- does not matter. entry = {type, title, have, need, mapID, x, y (0..1)}, a coming one also {detail}, the current one
+-- {quest (the objective belongs to), place, wide, high (yards of the whole map, for a distance)}.
+function public.Path(count)
+    local first = Q.db and Q.Steps()[1]
+    if not first or hiddenByInstance() then return nil end
+    local way = first.lead ~= nil
+    local card = V.Card(first, way)
+    local now = {type = card.type, title = card.title, quest = card.forQuest, place = card.place, have = card.have, need = card.need}
+    now.mapID, now.x, now.y = pointOf(card.site)
+    local world = now.mapID and Q.route.world
+    if world then
+        local x0, y0 = world:WorldPos(card.site.zone, 0, 0)
+        local x1, y1 = world:WorldPos(card.site.zone, 100, 100)
+        if x0 and x1 then now.wide, now.high = math.abs(y1 - y0), math.abs(x1 - x0) end
+    end
+    local coming, steps = {}, Q.Steps()
+    for i = way and 1 or 2, #steps do                       -- after a flight or a ship comes the first step itself
+        if #coming >= count then break end
+        local step = steps[i]
+        local entry = {type = V.Type(step), title = V.Title(step), detail = V.Detail(step)}
+        entry.have, entry.need = V.Progress(step)
+        entry.mapID, entry.x, entry.y = pointOf(V.Place(step))
+        coming[#coming + 1] = entry
+    end
+    return {now = now, next = coming}
+end
+
 function UI.ToggleStepBar()
     if not Q.db then return end
     if Q.db.ui.stepBarShown ~= false and outOfPlace() then   -- inside the click counts for this instance only

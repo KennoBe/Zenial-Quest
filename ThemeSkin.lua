@@ -57,26 +57,6 @@ function T.Panel(frame, kind)
     return flatBackdrop(frame, spec[1], spec[2], spec[3], spec[4])
 end
 
--- Soft drop shadow: four gradient strips outside the frame. Needs a real gradient; without one the strips
--- stay hidden (a flat dark band would look like a second border).
-function T.Shadow(frame, size, strength)
-    if not frame or frame.zenialShadow or not frame.CreateTexture then return frame end
-    size, strength = size or 12, strength or .5
-    local shadow = {}
-    frame.zenialShadow = shadow
-    local function strip(orientation, from, to, place)
-        local texture = frame:CreateTexture(nil, "BACKGROUND")
-        place(texture)
-        if not T.SetGradient(texture, orientation, "shadow", "shadow", from, to) then texture:Hide() end
-        shadow[#shadow + 1] = texture
-    end
-    strip("VERTICAL", 0, strength, function(t) t:SetPoint("BOTTOMLEFT", frame, "TOPLEFT", 0, 0); t:SetPoint("BOTTOMRIGHT", frame, "TOPRIGHT", 0, 0); t:SetHeight(size) end)
-    strip("VERTICAL", strength, 0, function(t) t:SetPoint("TOPLEFT", frame, "BOTTOMLEFT", 0, 0); t:SetPoint("TOPRIGHT", frame, "BOTTOMRIGHT", 0, 0); t:SetHeight(size) end)
-    strip("HORIZONTAL", 0, strength, function(t) t:SetPoint("TOPRIGHT", frame, "TOPLEFT", 0, 0); t:SetPoint("BOTTOMRIGHT", frame, "BOTTOMLEFT", 0, 0); t:SetWidth(size) end)
-    strip("HORIZONTAL", strength, 0, function(t) t:SetPoint("TOPLEFT", frame, "TOPRIGHT", 0, 0); t:SetPoint("BOTTOMLEFT", frame, "BOTTOMRIGHT", 0, 0); t:SetWidth(size) end)
-    return frame
-end
-
 -- Thin gold line along the top edge that fades out to the right: the one brand accent of a window.
 local function accentLine(frame, height)
     local line = frame:CreateTexture(nil, "OVERLAY")
@@ -85,13 +65,12 @@ local function accentLine(frame, height)
     return line
 end
 
--- Dialogs and secondary windows: raised card, gold accent line, drop shadow.
+-- Dialogs and secondary windows: raised card, gold accent line.
 function T.Shell(frame)
     flatBackdrop(frame, "panel", .995, "edge")
     if not frame or frame.zenialShellSkin then return frame end
     local skin = {}; frame.zenialShellSkin = skin
     skin.accent = accentLine(frame, 2)
-    T.Shadow(frame, 14, .55)
     return frame
 end
 
@@ -101,7 +80,6 @@ function T.Window(frame)
     if not frame or frame.zenialWindowSkin then return frame end
     local skin = {}; frame.zenialWindowSkin = skin
     skin.accent = accentLine(frame, 2)
-    T.Shadow(frame, 16, .6)
     return frame
 end
 
@@ -655,11 +633,10 @@ function T.StyleCheckbox(check)
     return check
 end
 
--- Popup of a dropdown: a raised card with a soft shadow, above the page it opens over.
+-- Popup of a dropdown: a raised card above the page it opens over.
 function T.StylePopup(frame)
     if not frame then return frame end
     T.Panel(frame, "raised")
-    T.Shadow(frame, 8, .5)
     return frame
 end
 

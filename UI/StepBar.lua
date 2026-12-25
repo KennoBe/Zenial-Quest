@@ -366,7 +366,7 @@ local function buildHead(frame)
     local zone = CreateFrame("Button", nil, head)
     frame.zoneButton = zone
     zone:SetPoint("TOPLEFT", head, "TOPLEFT", 0, 0); zone:SetHeight(G.top)
-    frame.zone = text(head, "heading", "text")
+    frame.zone = R.Size(text(head, "body", "text"), R.SIZE.zone, 16)
     frame.zone:SetPoint("LEFT", head, "TOPLEFT", PAD, -(G.top / 2 + 1))
     zone.arrow = K.Icon(zone, "chevronDown", 12, "dim")
     zone.arrow:SetPoint("LEFT", frame.zone, "RIGHT", 4, 0)
@@ -441,14 +441,14 @@ local function buildCard(frame)
     cur.glyph = K.Icon(cur.square, "check", 24, "gold"); cur.glyph:SetPoint("CENTER", cur.square, "CENTER", 0, 0)
 
     frame.lead = text(cur, "caption", "goldDim")
-    frame.title = text(cur, "heading", "goldText")
-    frame.ruler = text(cur, "heading", "goldText"); frame.ruler:Hide()      -- only measures the words of a name
+    frame.title = R.Size(text(cur, "heading", "goldText"), R.SIZE.goal, G.title)
+    frame.ruler = R.Size(text(cur, "heading", "goldText"), R.SIZE.goal, G.title); frame.ruler:Hide()      -- only measures the words of a name
     frame.where = text(cur, "caption", "textSoft")
-    frame.progress = K.ProgressBar(cur, {width = 100, height = 6})
-    frame.count = text(cur, "caption", "text", "RIGHT"); frame.count:SetWidth(G.side)
+    frame.progress = K.ProgressBar(cur, {width = 100, height = G.bar})
+    frame.count = R.Size(text(cur, "caption", "text", "RIGHT"), R.SIZE.fact, G.third); frame.count:SetWidth(G.side)
     frame.arrow = K.Icon(cur, "chevronRight", 18, "gold")
     frame.arrow:SetPoint("TOPRIGHT", cur, "TOPRIGHT", -PAD, -(G.squareY - 4))
-    frame.distance = text(cur, "caption", "goldBright", "RIGHT"); frame.distance:SetWidth(G.way - 20)
+    frame.distance = R.Size(text(cur, "caption", "goldBright", "RIGHT"), R.SIZE.fact, 16); frame.distance:SetWidth(G.way - 20)
     frame.distance:SetPoint("TOPRIGHT", cur, "TOPRIGHT", -PAD, -(G.squareY + 14))
     frame.status = K.Text(cur, "", "body", "textSoft")            -- instead of the card: planning, nothing left, no data
     frame.status:SetJustifyH("LEFT"); frame.status:SetJustifyV("TOP"); frame.status:SetWordWrap(true); frame.status:Hide()
@@ -732,12 +732,12 @@ local function fillCard(frame, r, width)
     if where then put(frame.where, cur, G.textX, y, counted and G.side + PAD + 6 or PAD) end
     frame.progress:SetShown(counted and not where)
     if counted and not where then
-        frame.progress:ClearAllPoints(); frame.progress:SetPoint("TOPLEFT", cur, "TOPLEFT", G.textX, -(y + 4))
+        frame.progress:ClearAllPoints(); frame.progress:SetPoint("TOPLEFT", cur, "TOPLEFT", G.textX, -(y + (G.third - G.bar) / 2))
         frame.progress:SetBarWidth(width - G.textX - G.side - PAD - 6); frame.progress:SetValue(view.have, view.need)
     end
     cur.mark:SetHeight(math.max(G.square, r.cardHead - y0 - G.under))
     frame.arrow:ClearAllPoints(); frame.arrow:SetPoint("TOPRIGHT", cur, "TOPRIGHT", -PAD, -(y0 - 4))
-    frame.distance:ClearAllPoints(); frame.distance:SetPoint("TOPRIGHT", cur, "TOPRIGHT", -PAD - 20, -(y0 - 2))
+    frame.distance:ClearAllPoints(); frame.distance:SetPoint("TOPRIGHT", cur, "TOPRIGHT", -PAD - 20, -(y0 - 3))
 end
 
 local function showCard(frame, shown)
@@ -808,6 +808,11 @@ function UI.CloseStepBar()
     shownInside = false
     UI.RefreshStepBar()
 end
+
+-- For other ZENIAL addons: whether the window is on the screen with a current step.
+local public = type(_G.ZenialQuest) == "table" and _G.ZenialQuest or {}
+_G.ZenialQuest = public
+function public.StepWindowShown() return bar ~= nil and bar:IsVisible() and bar.step ~= nil end
 
 function UI.ToggleStepBar()
     if not Q.db then return end

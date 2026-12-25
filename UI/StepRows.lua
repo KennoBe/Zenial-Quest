@@ -27,6 +27,15 @@ function R.Text(parent, role, key, justify)
 end
 local text = R.Text
 
+-- Another size than the role has: only what is read first in this window; the roles of the shared design stay as they are.
+R.SIZE = {zone = 12, goal = 15, fact = 13, chance = 12}
+function R.Size(fs, size, height)
+    local file, _, flags = fs:GetFont()
+    if type(file) == "string" and file ~= "" then fs:SetFont(file, size, flags or "") end
+    fs:SetHeight(height)
+    return fs
+end
+
 function R.Put(fs, parent, x, y, right)
     fs:ClearAllPoints()
     fs:SetPoint("TOPLEFT", parent, "TOPLEFT", x, -y)
@@ -150,7 +159,7 @@ function MAKE.target(frame)
     b.portrait:SetSize(PORTRAIT, PORTRAIT); b.portrait:SetPoint("LEFT", b, "LEFT", 2, 0)
     b.icon = K.Icon(b, "check", 14, "gold"); b.icon:SetPoint("CENTER", b, "LEFT", 2 + PORTRAIT / 2, 0)
     b.dist = text(b, "caption", "dim", "RIGHT"); b.dist:SetWidth(DIST_W); b.dist:SetPoint("RIGHT", b, "RIGHT", -6, 0)
-    b.info = text(b, "caption", "text", "RIGHT")
+    b.info = R.Size(text(b, "caption", "text", "RIGHT"), R.SIZE.chance, 16)
     b.name = text(b, "body", "text")
     rowMouse(b)
     return b
@@ -160,7 +169,7 @@ function DRAW.target(frame, b, cell)
     b:SetPoint("TOPLEFT", frame, "TOPLEFT", PAD, -cell.y); b:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -PAD, -cell.y)
     V.SetGlyph(b.icon, row.type, "gold")
     R.Portrait(b.portrait, row.npc, b.icon, PORTRAIT)
-    local far = V.Place(row.step) and DIST_W + 2 or 0              -- the distance keeps its place while it is not known yet
+    local far = cell.far and DIST_W + 2 or 0                       -- the same column in every row of the group, also without a distance
     b.info:SetText(row.count or "")
     local room = row.count and math.ceil(textWidth(b.info)) + 2 or 0
     b.info:SetWidth(math.max(1, room))
@@ -293,6 +302,9 @@ function MAKE.heading(frame)
     b.icon = K.Icon(b, "chevronRight", 12, "dim"); b.icon:SetPoint("CENTER", b, "LEFT", PAD + 12, 0)
     b.label = text(b, "caption", "muted"); b.label:SetPoint("LEFT", b, "LEFT", G.rowX, 0)
     b.names = text(b, "caption", "dim")
+    b.line = b:CreateTexture(nil, "ARTWORK"); b.line:SetHeight(1)  -- the coming steps are set apart from the task of now
+    Th.Tint(b.line, "SetColorTexture", "line")
+    b.line:SetPoint("TOPLEFT", b, "TOPLEFT", PAD, 4); b.line:SetPoint("TOPRIGHT", b, "TOPRIGHT", -PAD, 4)
     b:SetScript("OnClick", function(self)
         if self.group == "near" then UI.SetNearOpen(not self.open) end
     end)
@@ -308,7 +320,7 @@ function DRAW.heading(frame, b, cell)
     local near = cell.group == "near"
     b.group, b.open, b.rows = cell.group, cell.open, cell.rows
     b:SetPoint("TOPLEFT", frame, "TOPLEFT", 0, -cell.y); b:SetPoint("TOPRIGHT", frame, "TOPRIGHT", 0, -cell.y)
-    b.icon:SetShown(near)
+    b.icon:SetShown(near); b.line:SetShown(not near)
     if near then Th.SetIcon(b.icon, cell.open and "chevronDown" or "chevronRight", "dim") end
     b.label:SetText(near and L.near .. " (" .. #cell.rows .. ")" or L.nextUp)
     local wide = math.ceil(textWidth(b.label)) + 2

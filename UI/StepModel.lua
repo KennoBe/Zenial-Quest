@@ -21,9 +21,10 @@ local G = {
     square = 40, squareY = 10, under = 8,       -- the square of the card, its place under the head, the air under it
     tightY = 6, tightUnder = 4,     -- the same two in the lowest window
     textX = 62, rowX = 38,          -- texts beside the square, texts of every row under it
-    side = 56,                      -- the count at the right of the third line
-    way = 74,                       -- arrow and distance at the right of the first line
-    title = 16, third = 14,         -- a line of the title, the line under it (place or progress)
+    side = 64,                      -- the count at the right of the third line
+    way = 80,                       -- arrow and distance at the right of the first line
+    title = 18, third = 14,         -- a line of the title, the line under it (place or progress)
+    bar = 8,                        -- the progress bar in the third line
     gap = 8, small = 3,             -- between two groups, between two kinds of rows
     line = 17, target = 24, item = 28, heading = 18, row = 24, tall = 36, zone = 20, foot = 24,
 }
@@ -550,7 +551,7 @@ local function compose(model, o, p)
     r.squareY = p.tight and G.tightY or G.squareY
     r.titleLines = p.lines
     r.third = now.need ~= nil and now.need > 1 or now.place ~= nil
-    r.thirdY = r.squareY + 12 + G.title * p.lines + G.small
+    r.thirdY = r.squareY + 12 + G.title * p.lines + (p.tight and 1 or G.small)
     r.cardHead = math.max(r.squareY + G.square, r.thirdY + (r.third and G.third or 0)) + (p.tight and G.tightUnder or G.under)
     if fixed and fixed.cardHead then r.cardHead = fixed.cardHead end
     if fixed then
@@ -811,6 +812,10 @@ function M.Layout(model, o)
         else break end
         r = compose(model, o, p)
     end
+    -- the distances have one column in all target rows: a row without a place must not put its chance there
+    local far = false
+    for _, c in ipairs(r.cells) do far = far or (c.kind == "target" and V.Place(c.row.step) ~= nil) end
+    for _, c in ipairs(r.cells) do if c.kind == "target" then c.far = far end end
     return r
 end
 

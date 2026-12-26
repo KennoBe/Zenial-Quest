@@ -16,7 +16,8 @@
 --   K.Dot(parent[, colorKey, size])               status dot
 --   K.Plate(owner[, kind])                        card surface made of owner textures only; :Place(x, y, w, h), :SetShown
 --   K.FilterBar(owner)                            plate behind a page's filter controls
---   K.Segmented(parent, items, onSelect)          joined switch for 2-4 options; :Select(key), :GetSelected()
+--   K.Segmented(parent, items, onSelect)          joined switch for 2-4 values of one setting or filter (never the sub menu of a page); :Select(key), :GetSelected()
+--   K.Tabs(parent, items, onSelect)               sub menu of a page: underlined tabs with a hairline below; :Select(key), :Fit(width), :SetCount(key, n)
 --   K.DialogHeader(dialog, title[, onClose])      head band for a dialog around its existing title; :SetSubtitle(text)
 --   K.Paint(colorKey, text)                       text wrapped in a palette colour code (for item.display)
 --   K.Fact(label, value[, valueKey])              dimmed label followed by a bright value
@@ -413,6 +414,139 @@ function K.Segmented(parent, items, onSelect)
     layout()
     if items and items[1] then seg:Select(items[1].key) end
     return seg
+end
+
+-- ---------------------------------------------------------------------------------------------
+-- Tab row: the sub menu of a page or of a view. Every sub menu is built with this, so they all look alike:
+-- underlined tabs from the left edge, each as wide as its caption, a hairline below over the whole width.
+-- An action of the page sits at the right end of the same row (the page anchors it: TOPRIGHT of the row,
+-- K.TabMetrics.actionY down, button height T.metrics.button).
+-- items = { { key = "x", label = "Text" }, ... }. A click selects the tab and calls onSelect(key);
+-- :Select(key) only redraws, nil marks no tab.
+--   :Fit(width[, reserve])    width of the row: length of the hairline and the room of the tabs. reserve keeps
+--                             that much free at the right end for the page's action. Captions that do not fit
+--                             at full padding move closer together. Returns true while every shown tab fits
+--                             with at least K.TabMetrics.minPad beside its caption.
+--   :SetCount(key, n)         a number behind the caption (nil or 0 removes it)
+--   :SetLabel(key, text)      another caption
+--   :SetTabShown(key, shown)  hides a tab, the others close the gap
+--   :NaturalWidth()           width of the shown tabs at full padding
+--   :UsedWidth()              width the shown tabs take after the last layout
+--   row.tabs (buttons in order, each with .zenialKey), row.buttons[key], row.line
+-- The row is K.TabMetrics.rowHeight high; content starts K.TabMetrics.contentGap below it.
+-- ---------------------------------------------------------------------------------------------
+local TAB = { height = 30, rowHeight = 32, pad = 14, minPad = 6, gap = 4, minWidth = 64, actionY = 2, contentGap = 8 }
+K.TabMetrics = TAB
+function K.Tabs(parent, items, onSelect)
+    local row = CreateFrame("Frame", nil, parent)
+    row.frame = row
+    row.tabs, row.buttons = {}, {}
+    local measure = K.Text(row, "", "body")
+    measure:Hide(); call(measure, "SetWordWrap", false)
+    row.line = row:CreateTexture(nil, "ARTWORK")
+    T.Tint(row.line, "SetColorTexture", "lineSoft")
+    local function caption(button)
+        local count = button.zenialCount
+        if count then return button.zenialLabel .. "  " .. K.Paint("success", tostring(count)), button.zenialLabel .. "  " .. tostring(count) end
+        return button.zenialLabel, button.zenialLabel
+    end
+    local function textWidth(button)
+        local _, plain = caption(button)
+        measure:SetText(plain)
+        local width = measure:GetStringWidth()
+        return type(width) == "number" and width == width and width > 0 and math.ceil(width) or 0
+    end
+    local function widths(pad, floor)
+        local total, count = 0, 0
+        for _, button in ipairs(row.tabs) do
+            if not button.zenialTabHidden then
+                button.zenialTabWidth = math.max(floor, button.zenialTextWidth + 2 * pad)
+                total = total + button.zenialTabWidth; count = count + 1
+            end
+        end
+        return total + math.max(0, count - 1) * TAB.gap, count
+    end
+    local function layout()
+        local textTotal = 0
+        for _, button in ipairs(row.tabs) do
+            button.zenialTextWidth = textWidth(button)
+            if not button.zenialTabHidden then textTotal = textTotal + button.zenialTextWidth end
+        end
+        local total, count = widths(TAB.pad, TAB.minWidth)
+        row.zenialNatural = total
+        local room = row.zenialRoom and math.max(0, row.zenialRoom - (row.zenialReserve or 0))
+        if room and total > room and count > 0 then
+            local pad = math.floor((room - (count - 1) * TAB.gap - textTotal) / (2 * count))
+            total = widths(math.max(TAB.minPad, math.min(TAB.pad, pad)), 0)
+        end
+        local x = 0
+        for _, button in ipairs(row.tabs) do
+            if button.zenialTabHidden then
+                button:Hide()
+            else
+                button:ClearAllPoints(); button:SetPoint("TOPLEFT", row, "TOPLEFT", x, 0)
+                button:SetSize(button.zenialTabWidth, TAB.height)
+                button:Show()
+                x = x + button.zenialTabWidth + TAB.gap
+            end
+        end
+        row.zenialUsed = total
+        row.zenialFits = not room or total <= room
+        local width = math.max(1, row.zenialRoom or total)
+        row:SetSize(width, TAB.rowHeight)
+        row.line:ClearAllPoints(); row.line:SetPoint("TOPLEFT", row, "TOPLEFT", 0, -(TAB.height + 1)); row.line:SetSize(width, 1)
+        return row.zenialFits
+    end
+    for index, item in ipairs(items or {}) do
+        local button = T.Button(row, item.label or tostring(item.key), TAB.minWidth, TAB.height, nil, "tab")
+        button.zenialKey = item.key
+        button.zenialLabel = item.label or tostring(item.key)
+        button:SetScript("OnClick", function(self)
+            row:Select(self.zenialKey)
+            if onSelect then onSelect(self.zenialKey) end
+        end)
+        T.SetSelected(button, false)
+        row.tabs[index] = button
+        row.buttons[item.key] = button
+    end
+    function row:Select(key)
+        self.selected = key
+        for _, button in ipairs(self.tabs) do T.SetSelected(button, key ~= nil and button.zenialKey == key) end
+    end
+    function row:GetSelected() return self.selected end
+    function row:Fit(width, reserve)
+        self.zenialRoom = type(width) == "number" and width > 0 and math.floor(width) or nil
+        self.zenialReserve = type(reserve) == "number" and reserve > 0 and math.ceil(reserve) or nil
+        return layout()
+    end
+    function row:SetLabel(key, value)
+        local button = self.buttons[key]
+        if not button or button.zenialLabel == value then return end
+        button.zenialLabel = tostring(value or "")
+        button:SetText((caption(button)))
+        layout()
+    end
+    function row:SetCount(key, count)
+        local button = self.buttons[key]
+        count = type(count) == "number" and count > 0 and count or nil
+        if not button or button.zenialCount == count then return end
+        button.zenialCount = count
+        button:SetText((caption(button)))
+        layout()
+    end
+    function row:SetTabShown(key, shown)
+        local button = self.buttons[key]
+        local hidden = shown == false or nil
+        if not button or button.zenialTabHidden == hidden then return end
+        button.zenialTabHidden = hidden
+        layout()
+    end
+    function row:NaturalWidth() return self.zenialNatural or 0 end
+    function row:UsedWidth() return self.zenialUsed or 0 end
+    function row:Fits() return self.zenialFits ~= false end
+    layout()
+    if items and items[1] then row:Select(items[1].key) end
+    return row
 end
 
 -- ---------------------------------------------------------------------------------------------
